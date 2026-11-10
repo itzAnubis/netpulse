@@ -3,17 +3,28 @@ import ipaddress
 import re
 import socket
 import subprocess
-from typing import Dict, List, Tuple
-from config import DNS_TIMEOUT_SEC, NBTSTAT_TIMEOUT_SEC, PING_TIMEOUT_MS
+from typing import Any, Dict, List, Set, Tuple
+from config import (
+    COMMON_ADMIN_PORTS,
+    DNS_TIMEOUT_SEC,
+    NBTSTAT_TIMEOUT_SEC,
+    PING_CONCURRENCY_LIMIT,
+    PING_TIMEOUT_MS,
+)
+from oui import lookup_vendor
 
 
-async def _ping_host(ip: str) -> None:
-    proc = await asyncio.create_subprocess_exec(
-        "ping", "-n", "1", "-w", str(PING_TIMEOUT_MS), str(ip),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    await proc.wait()
+async def _ping_host(ip: str, sem: asyncio.Semaphore) -> None:
+    async with sem:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ping", "-n", "1", "-w", str(PING_TIMEOUT_MS), str(ip),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+        except Exception:
+            pass
 
 
 async def resolve_windows_name(ip: str) -> str:
@@ -44,41 +55,175 @@ async def resolve_windows_name(ip: str) -> str:
         return "Unknown / Non-Windows"
 
 
+def normalize_mac(mac: str) -> str:
+    clean = "".join(c for c in mac if c.isalnum()).lower()
+    if len(clean) == 12:
+        return "-".join(clean[i : i + 2] for i in range(0, 12, 2))
+    return mac.strip().lower().replace(":", "-")
+
+
 def read_arp_cache() -> Dict[str, str]:
-    output = subprocess.check_output(["arp", "-a"]).decode("latin1", errors="ignore")
+    """
+    Parses Windows ARP table. Filters out multicast/broadcast entries
+    and preserves real unicast devices (both dynamic and static).
+    """
+    try:
+        output = subprocess.check_output(["arp", "-a"]).decode("latin1", errors="ignore")
+    except Exception:
+        return {}
+
     entries = {}
     pattern = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]+)\s+(\w+)")
     for match in pattern.finditer(output):
-        ip, mac, entry_type = match.groups()
-        if entry_type.lower() == "dynamic":
-            entries[ip] = mac.lower()
+        ip, mac, _ = match.groups()
+        norm_mac = normalize_mac(mac)
+
+        # Skip broadcast and multicast MACs
+        if norm_mac in ("ff-ff-ff-ff-ff-ff", "00-00-00-00-00-00"):
+            continue
+        if norm_mac.startswith("01-00-5e") or norm_mac.startswith("33-33-"):
+            continue
+
+        # Skip multicast/broadcast IP ranges
+        try:
+            ip_obj = ipaddress.IPv4Address(ip)
+            if ip_obj.is_multicast or ip_obj.is_reserved or ip.endswith(".255"):
+                continue
+        except Exception:
+            continue
+
+        entries[ip] = norm_mac
     return entries
 
 
-async def scan_multiple_subnets(cidrs: List[str]) -> Tuple[List[Dict[str, str]], List[str], List[str]]:
+def parse_and_validate_subnets(subnet_strings: List[str]) -> Tuple[List[ipaddress.IPv4Network], List[str]]:
     """
-    Accepts a list of CIDR strings (e.g. ['1.55.2.0/24', '192.168.1.0/24']).
-    Performs concurrent pings across all subnets and collects ARP & Hostnames.
+    Validates subnet strings or individual IPs and returns valid networks and error strings.
     """
-    all_hosts = []
-    for cidr in cidrs:
-        cidr_clean = cidr.strip()
-        if cidr_clean:
-            net = ipaddress.ip_network(cidr_clean, strict=False)
-            all_hosts.extend([str(ip) for ip in net.hosts()])
+    valid_nets = []
+    errors = []
 
-    # Ping sweep across all target subnets concurrently
-    await asyncio.gather(*(_ping_host(ip) for ip in all_hosts))
+    for raw in subnet_strings:
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            if "/" not in item:
+                # Single host IP entered, treat as /32
+                net = ipaddress.ip_network(f"{item}/32", strict=False)
+            else:
+                net = ipaddress.ip_network(item, strict=False)
+
+            if net.num_addresses > 4096:
+                errors.append(f"Subnet {item} is too large ({net.num_addresses} IPs). Maximum 4096 allowed per scan.")
+                continue
+
+            valid_nets.append(net)
+        except Exception as e:
+            errors.append(f"Invalid subnet/IP '{item}': {e}")
+
+    return valid_nets, errors
+
+
+async def scan_multiple_subnets(cidrs: List[str]) -> Tuple[List[Dict[str, str]], List[Tuple[str, str]], List[str]]:
+    """
+    Performs concurrent pings across target subnets with semaphore throttling.
+    Returns:
+      - active_records: list of dicts with ip_address, mac_address, hostname, vendor
+      - free_records: list of (ip_address, subnet_str) tuples accurately mapped to their subnet
+      - all_hosts: list of all scanned host IP strings
+    """
+    valid_nets, _ = parse_and_validate_subnets(cidrs)
+    if not valid_nets:
+        return [], [], []
+
+    subnet_map = {}
+    all_hosts = []
+
+    for net in valid_nets:
+        net_str = str(net)
+        if net.num_addresses == 1:
+            hosts = [str(net.network_address)]
+        else:
+            hosts = [str(ip) for ip in net.hosts()]
+
+        for h in hosts:
+            all_hosts.append(h)
+            subnet_map[h] = net_str
+
+    # Ping sweep throttled by semaphore to prevent socket/process exhaustion
+    sem = asyncio.Semaphore(PING_CONCURRENCY_LIMIT)
+    await asyncio.gather(*(_ping_host(ip, sem) for ip in all_hosts))
 
     arp_table = read_arp_cache()
     taken_ips = [ip for ip in all_hosts if ip in arp_table]
 
     names = await asyncio.gather(*(resolve_windows_name(ip) for ip in taken_ips))
 
-    active_records = [
-        {"ip_address": ip, "mac_address": arp_table[ip], "hostname": name}
-        for ip, name in zip(taken_ips, names)
-    ]
-    free_ips = [ip for ip in all_hosts if ip not in arp_table]
+    active_records = []
+    for ip, name in zip(taken_ips, names):
+        mac = arp_table[ip]
+        active_records.append({
+            "ip_address": ip,
+            "mac_address": mac,
+            "hostname": name,
+            "vendor": lookup_vendor(mac),
+        })
 
-    return active_records, free_ips, all_hosts
+    free_ips_list = [ip for ip in all_hosts if ip not in arp_table]
+    free_records = [(ip, subnet_map[ip]) for ip in free_ips_list]
+
+    return active_records, free_records, all_hosts
+
+
+# ----------------- ADMIN TOOLBOX HELPERS -----------------
+
+async def check_port(ip: str, port: int, timeout: float = 0.6) -> bool:
+    """Tests if a TCP port is open on the target host."""
+    try:
+        conn = asyncio.open_connection(ip, port)
+        reader, writer = await asyncio.wait_for(conn, timeout=timeout)
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except Exception:
+        return False
+
+
+async def audit_host_ports(ip: str) -> Dict[int, Tuple[str, bool]]:
+    """Quickly probes all common administrative ports concurrently."""
+    tasks = [check_port(ip, port) for port in COMMON_ADMIN_PORTS.keys()]
+    results = await asyncio.gather(*tasks)
+    return {
+        port: (COMMON_ADMIN_PORTS[port], isOpen)
+        for port, isOpen in zip(COMMON_ADMIN_PORTS.keys(), results)
+    }
+
+
+def send_wake_on_lan(mac_address: str, broadcast_ip: str = "255.255.255.255", port: int = 9) -> bool:
+    """Sends a Wake-on-LAN Magic Packet to wake a sleeping computer."""
+    clean_mac = re.sub(r"[^0-9A-Fa-f]", "", mac_address)
+    if len(clean_mac) != 12:
+        return False
+    mac_bytes = bytes.fromhex(clean_mac)
+    magic_packet = b"\xff" * 6 + mac_bytes * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.sendto(magic_packet, (broadcast_ip, port))
+    return True
+
+
+def run_live_ping(ip: str, count: int = 3) -> Dict[str, Any]:
+    """Runs a live ping test against a host and returns output and round-trip stats."""
+    try:
+        proc = subprocess.run(
+            ["ping", "-n", str(count), "-w", "500", ip],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        output = proc.stdout
+        is_alive = proc.returncode == 0
+        return {"alive": is_alive, "output": output}
+    except Exception as e:
+        return {"alive": False, "output": f"Ping error: {e}"}
