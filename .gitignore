@@ -1,2 +1,18 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# SQLite Database & Cache
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 devices_cache.db
-_pycache___
+
+# Virtual Environment & Editor files
+venv/
+.venv/
+env/
+.vscode/
+.idea/
