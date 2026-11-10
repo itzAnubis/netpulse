@@ -29,7 +29,9 @@ def _set_cell_margins(cell, top=80, bottom=80, left=100, right=100):
     tcPr.append(tcMar)
 
 
-def generate_word_report(df_devices: pd.DataFrame, subnet_info: str) -> io.BytesIO:
+def generate_word_report(
+    df_devices: pd.DataFrame, subnet_info: str, include_credentials: bool = False
+) -> io.BytesIO:
     """
     Generates a true Landscape Microsoft Word report with full credential and inventory columns.
     """
@@ -63,6 +65,7 @@ def generate_word_report(df_devices: pd.DataFrame, subnet_info: str) -> io.Bytes
     meta_run = meta.add_run(
         f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  |  "
         f"Subnets: {subnet_info}  |  "
+        f"Credentials: {'included' if include_credentials else 'redacted'}  |  "
         f"Total Devices: {total_devs}  |  Online: {online_count}  |  Offline: {offline_count}"
     )
     meta_run.font.size = Pt(9)
@@ -112,7 +115,7 @@ def generate_word_report(df_devices: pd.DataFrame, subnet_info: str) -> io.Bytes
                 str(row.get("hostname", "")),
                 str(row.get("custom_name", "")),
                 str(row.get("remote_user", "")),
-                str(row.get("remote_password", "")),
+                str(row.get("remote_password", "")) if include_credentials else "••••••••",
                 str(row.get("notes", "")),
                 str(row.get("status", "")),
                 str(row.get("last_seen", "")),
@@ -145,7 +148,12 @@ def generate_word_report(df_devices: pd.DataFrame, subnet_info: str) -> io.Bytes
     return buffer
 
 
-def generate_excel_report(df_devices: pd.DataFrame, df_free: pd.DataFrame, subnet_info: str) -> io.BytesIO:
+def generate_excel_report(
+    df_devices: pd.DataFrame,
+    df_free: pd.DataFrame,
+    subnet_info: str,
+    include_credentials: bool = False,
+) -> io.BytesIO:
     """
     Generates a professionally styled Microsoft Excel (.xlsx) workbook with Device Inventory and Free IPs.
     """
@@ -172,7 +180,11 @@ def generate_excel_report(df_devices: pd.DataFrame, df_free: pd.DataFrame, subne
 
     ws_dev["A1"] = "Network Device Inventory & Remote Access"
     ws_dev["A1"].font = font_title
-    ws_dev["A2"] = f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Monitored Subnets: {subnet_info}"
+    ws_dev["A2"] = (
+        f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | "
+        f"Monitored Subnets: {subnet_info} | "
+        f"Credentials: {'included' if include_credentials else 'redacted'}"
+    )
     ws_dev["A2"].font = font_meta
 
     dev_headers = [
@@ -207,149 +219,7 @@ def generate_excel_report(df_devices: pd.DataFrame, df_free: pd.DataFrame, subne
                 r.get("hostname", ""),
                 r.get("custom_name", ""),
                 r.get("remote_user", ""),
-                r.get("remote_password", ""),
-                r.get("notes", ""),
-                r.get("status", ""),
-                r.get("first_seen", ""),
-                r.get("last_seen", ""),
-            ]
-            for col_idx, val in enumerate(entries, start=1):
-                cell = ws_dev.cell(row=row_pos, column=col_idx, value=str(val) if pd.notna(val) else "")
-                cell.border = thin_border
-                cell.alignment = Alignment(vertical="center")
-                if idx % 2 == 1:
-                    cell.fill = fill_alt
-                if col_idx == 10:  # Status
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                    if str(val) == "Online":
-                        cell.font = font_online
-                    else:
-                        cell.font = font_offline
-            row_pos += 1
-
-    # Freeze header and auto-filter
-    ws_dev.freeze_panes = "A5"
-    last_col_letter = get_column_letter(len(dev_headers))
-    ws_dev.auto_filter.ref = f"A4:{last_col_letter}{max(4, row_pos - 1)}"
-
-    for col in ws_dev.columns:
-        max_len = 0
-        col_letter = get_column_letter(col[0].column)
-        for cell in col:
-            if cell.row < 4:
-                continue
-            if cell.value:
-                max_len = max(max_len, len(str(cell.value)))
-        ws_dev.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 40)
-
-    # ---------------- SHEET 2: AVAILABLE (FREE) IPS ----------------
-    ws_free = wb.create_sheet(title="Available IPs Pool")
-    ws_free["A1"] = "Cached Available (Free) IP Pool"
-    ws_free["A1"].font = font_title
-    ws_free["A2"] = f"Total Free IPs: {len(df_free)} | Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-    ws_free["A2"].font = font_meta
-
-    free_headers = ["Available IP Address", "Subnet Pool", "Last Verified"]
-    for col_idx, h_text in enumerate(free_headers, start=1):
-        cell = ws_free.cell(row=4, column=col_idx, value=h_text)
-        cell.font = font_header
-        cell.fill = fill_header
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    f_row_pos = 5
-    if not df_free.empty:
-        for idx, r in df_free.iterrows():
-            entries = [r.get("ip_address", ""), r.get("subnet", ""), r.get("last_checked", "")]
-            for col_idx, val in enumerate(entries, start=1):
-                cell = ws_free.cell(row=f_row_pos, column=col_idx, value=str(val) if pd.notna(val) else "")
-                cell.border = thin_border
-                cell.alignment = Alignment(vertical="center")
-                if idx % 2 == 1:
-                    cell.fill = fill_alt
-            f_row_pos += 1
-
-    ws_free.freeze_panes = "A5"
-    ws_free.auto_filter.ref = f"A4:C{max(4, f_row_pos - 1)}"
-    for col in ws_free.columns:
-        max_len = 0
-        col_letter = get_column_letter(col[0].column)
-        for cell in col:
-            if cell.row < 4:
-                continue
-            if cell.value:
-                max_len = max(max_len, len(str(cell.value)))
-        ws_free.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 35)
-
-    buffer = io.BytesIO()
-    wb.save(buffer)
-    buffer.seek(0)
-    return buffer
-
-
-
-def generate_excel_report(df_devices: pd.DataFrame, df_free: pd.DataFrame, subnet_info: str) -> io.BytesIO:
-    """
-    Generates a professionally styled Microsoft Excel (.xlsx) workbook with Device Inventory and Free IPs.
-    """
-    wb = openpyxl.Workbook()
-
-    # Style definitions
-    font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    fill_header = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
-    font_title = Font(name="Calibri", size=14, bold=True, color="1F4E79")
-    font_meta = Font(name="Calibri", size=9, italic=True, color="666666")
-    fill_alt = PatternFill(start_color="F2F5F9", end_color="F2F5F9", fill_type="solid")
-    font_online = Font(name="Calibri", size=10, bold=True, color="008000")
-    font_offline = Font(name="Calibri", size=10, bold=True, color="CC0000")
-    thin_border = Border(
-        left=Side(style="thin", color="D3D3D3"),
-        right=Side(style="thin", color="D3D3D3"),
-        top=Side(style="thin", color="D3D3D3"),
-        bottom=Side(style="thin", color="D3D3D3"),
-    )
-
-    # ---------------- SHEET 1: DEVICE INVENTORY ----------------
-    ws_dev = wb.active
-    ws_dev.title = "Device Inventory"
-
-    ws_dev["A1"] = "Network Device Inventory & Remote Access"
-    ws_dev["A1"].font = font_title
-    ws_dev["A2"] = f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Monitored Subnets: {subnet_info}"
-    ws_dev["A2"].font = font_meta
-
-    dev_headers = [
-        "MAC Address",
-        "Current IP",
-        "All Historical IPs",
-        "Hardware Vendor",
-        "NetBIOS Hostname",
-        "Custom Name",
-        "Remote User",
-        "Remote Password",
-        "Notes / Location",
-        "Status",
-        "First Seen",
-        "Last Active",
-    ]
-
-    for col_idx, h_text in enumerate(dev_headers, start=1):
-        cell = ws_dev.cell(row=4, column=col_idx, value=h_text)
-        cell.font = font_header
-        cell.fill = fill_header
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-
-    row_pos = 5
-    if not df_devices.empty:
-        for idx, r in df_devices.iterrows():
-            entries = [
-                r.get("mac_address", ""),
-                r.get("current_ip", ""),
-                r.get("ip_addresses", ""),
-                r.get("vendor", ""),
-                r.get("hostname", ""),
-                r.get("custom_name", ""),
-                r.get("remote_user", ""),
-                r.get("remote_password", ""),
+                r.get("remote_password", "") if include_credentials else "••••••••",
                 r.get("notes", ""),
                 r.get("status", ""),
                 r.get("first_seen", ""),

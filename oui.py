@@ -1,9 +1,8 @@
-import json
+import csv
+import gzip
 import re
 import sqlite3
-import urllib.request
-from typing import Optional
-from config import DB_FILE
+from config import DB_FILE, OUI_FILE
 
 # Comprehensive local offline dictionary for common enterprise and network hardware
 OFFLINE_OUI = {
@@ -187,6 +186,59 @@ OFFLINE_OUI = {
 }
 
 
+def load_oui_csv() -> int:
+    """
+    Loads the bundled IEEE OUI CSV (gzip) into the local oui_cache table.
+    Runs entirely offline; returns the number of prefixes inserted.
+    """
+    if not OUI_FILE.exists():
+        return 0
+
+    try:
+        stat = OUI_FILE.stat()
+        fingerprint = f"{stat.st_size}:{int(stat.st_mtime)}"
+        with sqlite3.connect(DB_FILE, timeout=10) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "CREATE TABLE IF NOT EXISTS oui_meta (key TEXT PRIMARY KEY, value TEXT)"
+            )
+            cursor.execute("SELECT COUNT(*) FROM oui_cache")
+            existing = cursor.fetchone()[0]
+            cursor.execute("SELECT value FROM oui_meta WHERE key = 'source_fingerprint'")
+            row = cursor.fetchone()
+            if existing >= 1000 and row and row[0] == fingerprint:
+                return 0
+
+            if existing:
+                # Old/partial cache (e.g. from a previous online lookup or older CSV).
+                cursor.execute("DELETE FROM oui_cache")
+
+            inserted = 0
+            with gzip.open(OUI_FILE, "rt", encoding="utf-8-sig", errors="ignore", newline="") as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    prefix = (row.get("Assignment") or "").strip().upper()
+                    vendor = (row.get("Organization Name") or "").strip()
+                    if len(prefix) != 6 or not vendor:
+                        continue
+                    if not all(c in "0123456789ABCDEF" for c in prefix):
+                        continue
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO oui_cache (mac_prefix, vendor) VALUES (?, ?)",
+                        (prefix, vendor),
+                    )
+                    inserted += 1
+            cursor.execute(
+                "INSERT INTO oui_meta (key, value) VALUES ('source_fingerprint', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (fingerprint,),
+            )
+            conn.commit()
+            return inserted
+    except Exception:
+        return 0
+
+
 def _get_clean_prefix(mac: str) -> str:
     cleaned = re.sub(r"[^0-9A-Fa-f]", "", mac).upper()
     return cleaned[:6] if len(cleaned) >= 6 else ""
@@ -204,7 +256,7 @@ def is_locally_administered(mac: str) -> bool:
     return False
 
 
-def lookup_vendor(mac: str, allow_online: bool = False) -> str:
+def lookup_vendor(mac: str) -> str:
     prefix = _get_clean_prefix(mac)
     if not prefix:
         return "Unknown"
@@ -216,9 +268,9 @@ def lookup_vendor(mac: str, allow_online: bool = False) -> str:
     if prefix in OFFLINE_OUI:
         return OFFLINE_OUI[prefix]
 
-    # 2. Check SQLite cache
+    # 2. Check the bundled/offline SQLite OUI cache
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with sqlite3.connect(DB_FILE, timeout=10) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT vendor FROM oui_cache WHERE mac_prefix = ?", (prefix,))
             row = cursor.fetchone()
@@ -226,25 +278,5 @@ def lookup_vendor(mac: str, allow_online: bool = False) -> str:
                 return row[0]
     except Exception:
         pass
-
-    # 3. Optional fallback to online API
-    if allow_online:
-        try:
-            url = f"https://api.maclookup.app/v2/macs/{prefix}"
-            req = urllib.request.Request(url, headers={"User-Agent": "NetworkInventory/2.0"})
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
-                data = json.loads(resp.read().decode())
-                if data.get("found") and data.get("company"):
-                    v = data["company"].strip()
-                    with sqlite3.connect(DB_FILE) as conn:
-                        cursor = conn.cursor()
-                        cursor.execute(
-                            "INSERT INTO oui_cache (mac_prefix, vendor) VALUES (?, ?) ON CONFLICT(mac_prefix) DO UPDATE SET vendor = excluded.vendor",
-                            (prefix, v),
-                        )
-                        conn.commit()
-                    return v
-        except Exception:
-            pass
 
     return "Generic Device"

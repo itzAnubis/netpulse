@@ -1,0 +1,97 @@
+# Network Inventory & Remote Access
+
+Offline Windows Streamlit dashboard for LAN inventory, credentials, local
+service monitoring, and Windows Firewall based client blocking.
+
+## Features
+
+- Concurrent ping/ARP discovery across multiple subnets.
+- Device inventory with vendor lookup, credentials, notes, and IP history.
+- Free-IP tracking and IP-conflict detection.
+- **Local Services & Clients**: see which TCP ports this PC listens on and
+  which LAN devices are connected to them, including MAC/vendor/process.
+- **Access Control**: block a connected client from a local port (or all local
+  ports) with Windows Firewall, and re-enable it later.
+- Word/Excel/CSV reports; passwords are redacted unless explicitly included.
+- Fully offline: no OIDC, no cloud APIs, no runtime downloads.
+- Local username/password login with admin and viewer roles.
+
+## Requirements
+
+- Windows (the scanner uses `ping`, `arp`, `nbtstat`, PowerShell, and Windows Firewall).
+- Python 3.13+ with the packages in `requirements.txt`.
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+For an air-gapped machine, download the wheels on a connected machine and copy
+them over:
+
+```powershell
+pip download -r requirements.txt -d vendor/wheels
+pip install --no-index --find-links vendor/wheels -r requirements.txt
+```
+
+## Run
+
+```powershell
+python -m streamlit run app.py
+```
+
+The app reads `.streamlit/config.toml` and listens on `0.0.0.0:8501`, so other
+devices on the LAN can open it. `run_server.vbs` launches the same command
+hidden, but hardcodes this repo path and Python location.
+
+### First run
+
+Open the dashboard and create the local administrator account. There is no
+default password. Additional users are managed in
+**Reports & Maintenance → Local Users**.
+
+- `admin`: scans, credential edits, firewall policies, user management.
+- `viewer`: read-only inventory; passwords are hidden and redacted from exports.
+
+### Access control
+
+Blocking uses Windows Firewall and requires the dashboard process to run as
+Administrator. Use `run_server_admin.vbs` (UAC prompt) or start it from an
+elevated terminal:
+
+```powershell
+# Start an elevated terminal, then:
+python -m streamlit run app.py
+```
+
+Without elevation the Access Control tab is read-only and shows a warning.
+Policies are stored in SQLite and can be re-applied after a restart.
+
+Limitations:
+
+- Rules only affect traffic to/from this PC.
+- Rules target the remote IP, not the MAC. **Reconcile all enabled policies**
+  refreshes the stored IP from device inventory for policies with a MAC, but a
+  DHCP reservation is still the more reliable option.
+- Existing TCP connections may continue until the app or connection closes.
+
+## Offline behavior
+
+- `oui.py` has no network code; vendor data comes from `data/oui.csv.gz` and
+  the local `oui_cache` table.
+- `.streamlit/config.toml` disables Streamlit usage statistics.
+- No external fonts, images, or JavaScript assets are used.
+- The only network traffic is the LAN scanning/tools you explicitly run.
+
+## Tests
+
+```powershell
+python -m pytest -q
+```
+
+## Notes
+
+- `devices_cache.db` is gitignored and contains the live inventory plus remote
+  credentials in plaintext. Do not commit or delete it.
+- The dashboard is served over HTTP. On an untrusted LAN, use an SSH tunnel or
+  put it behind a local HTTPS reverse proxy.
+- Only scan networks you are authorized to scan.

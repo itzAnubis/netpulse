@@ -1,0 +1,52 @@
+# AGENTS.md
+
+## What this is
+Windows-only Streamlit dashboard for LAN inventory, credentials, local service monitoring, and firewall-based client blocking.
+`app.py` is the entire UI; `scanner.py` = discovery/diagnostics; `db.py` = SQLite layer;
+`oui.py` = MAC vendor lookup; `exporter.py` = Word/Excel reports; `auth.py` = offline login;
+`sessions.py` = local listeners/clients; `access_control.py` = Windows Firewall policies.
+
+## Run / verify
+- `python -m streamlit run app.py` (reads `.streamlit/config.toml`: 0.0.0.0:8501, headless).
+- First run shows a local admin setup form; there is no default account. Manage users in **Reports & Maintenance → Local Users**.
+- `run_server.vbs` launches the same server hidden; it hardcodes `d:\projects\network` and `D:\python\Python314\python.exe`, so it breaks if the repo moves. It does not elevate. `run_server_admin.vbs` launches it elevated for firewall control.
+- Tests: `python -m pytest -q`. No lint/typecheck/CI.
+- Dependencies are pinned in `requirements.txt` / `requirements-dev.txt`; all are already installed for the `python` on PATH.
+
+## Auth / offline
+- Auth is local only: PBKDF2-HMAC-SHA256 hashes in the `users` table, `auth.require_login()` before any UI/data, admin/viewer roles, lockout after repeated failures.
+- Do not add OIDC, Google login, cloud calls, or runtime downloads. `oui.py` has no network code; vendor data comes from `data/oui.csv.gz` → `oui_cache`.
+- Streamlit telemetry is disabled in `.streamlit/config.toml`; keep it that way.
+- The dashboard is served over HTTP on the LAN. Passwords are sent in cleartext unless the user adds a local TLS/reverse-proxy setup.
+
+## Windows / scanner quirks
+- `scanner.py` shells out to `ping -n 1 -w ...`, `arp -a`, `nbtstat -A`; WOL uses a UDP broadcast. Won't work off Windows.
+- Discovery = throttled ping sweep, then a read of the local ARP cache. Active devices are ARP entries inside the scanned subnets; everything else is recorded as a free IP. Devices that block ICMP are invisible, and "free" means "absent from ARP".
+- Subnets over 4096 addresses are rejected; a bare IP is treated as `/32`.
+- `sessions.py` uses PowerShell `Get-NetTCPConnection`; it needs Windows but no extra Python package. Remote clients are matched to MACs via the local ARP cache.
+
+## Streamlit flow
+- Every rerun re-executes all of `app.py`; `init_db()` and `auth.require_login()` run before the sidebar/tabs. Tabs share module-level state; `execute_scan()` reads the sidebar's `valid_nets` global.
+- Scans fire only on "Run Scan Now" or an autorefresh tick, gated by `st.session_state["last_auto_tick"]`. Do not add scan triggers to ordinary widget edits/searches.
+- The Services tab uses `@st.fragment(run_every=5)` for live listeners/clients; don't move DB writes or firewall calls to module top level.
+- The `st.data_editor` save loops over the currently filtered rows only, so saving with a filter active skips filtered-out devices.
+
+## Data layer
+- `devices_cache.db` (repo root) is the live inventory and stores remote credentials in plaintext. It is gitignored; do not delete, regenerate, or commit it.
+- Schema creation and migrations live inline in `db.init_db()` (`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info`/`ALTER TABLE`). Add columns there; there is no migration tool.
+- Tables: `devices`, `device_ips`, `free_ips`, `oui_cache`, `oui_meta`, `users`, `login_attempts`, `service_clients`, `access_policies`, `events`.
+- Canonical MAC form is lowercase dash-separated (`utils.normalize_mac`); `db.py` and `scanner.py` both use it.
+- Timestamps are naive local `"%Y-%m-%d %H:%M:%S"` strings; `prune_offline_devices()` compares them lexically, so keep the format.
+- OUI lookup order: local `OFFLINE_OUI` dict → `oui_cache` → "Generic Device". `load_oui_csv()` reloads when `oui_meta.source_fingerprint` does not match `data/oui.csv.gz`.
+- Exports redact passwords unless `include_credentials=True`; only admins can enable it. CSV export must do the same.
+
+## Access control
+- `access_control.py` builds and runs `New-NetFirewallRule` / `Remove-NetFirewallRule` under the `NetInv` group. It must run elevated; without Windows admin, controls are read-only.
+- Policies are desired state in `access_policies`; actual rules are applied/removed explicitly or via "Reconcile". Don't apply rules at import time.
+- Blocking is IP-based (MAC is stored for identity) and only affects traffic to/from this PC. Existing TCP sessions may survive a block.
+- Safety: refuse loopback/unspecified/multicast, and the Services tab refuses to block the dashboard's own port (`server.port`).
+- Audit changes with `db.log_event()`.
+
+## Gotchas
+- The previous duplicate `COMMON_ADMIN_PORTS` and `generate_excel_report` definitions were removed; keep one definition.
+- `use_container_width=True` still works but Streamlit 1.67 warns it will be removed; prefer `width="stretch"` in new code.

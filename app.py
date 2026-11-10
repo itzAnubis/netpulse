@@ -1,20 +1,34 @@
 import asyncio
 from datetime import datetime
-import io
-import ipaddress
+import time
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-from config import DEFAULT_CIDRS
+import access_control
+import auth
+from config import DEFAULT_CIDRS, SERVICE_CLIENT_PERSIST_SECONDS, SESSION_REFRESH_SECONDS
 from db import (
+    create_access_policy,
+    delete_access_policy,
     delete_devices,
     detect_ip_conflicts,
+    get_access_policy,
     get_all_devices,
     get_cached_free_ips,
+    get_device_index,
+    get_enabled_access_policies,
+    get_known_service_clients,
+    get_recent_events,
     init_db,
+    list_access_policies,
+    log_event,
     prune_offline_devices,
+    record_service_clients,
     save_free_ips,
+    set_access_policy_enabled,
+    set_access_policy_result,
+    update_access_policy_ip,
     update_device_credentials,
     upsert_devices,
 )
@@ -26,6 +40,7 @@ from scanner import (
     scan_multiple_subnets,
     send_wake_on_lan,
 )
+from sessions import clients_for_storage, get_snapshot
 
 # ----------------- PAGE CONFIG -----------------
 st.set_page_config(
@@ -38,10 +53,21 @@ st.set_page_config(
 # Initialize Database Schema & Cache
 init_db()
 
+# Local username/password gate (offline; no OIDC or external provider).
+auth.require_login()
+current_user = auth.current_user() or {}
+is_admin_user = auth.is_admin()
+
 st.title("🌐 Network Device Inventory & Remote Access Assistant")
 
 # ----------------- SIDEBAR -----------------
 with st.sidebar:
+    st.caption(f"👤 **{current_user.get('username', '')}** — {current_user.get('role', '')}")
+    if st.button("🚪 Log out", use_container_width=True):
+        auth.logout()
+        st.rerun()
+    st.markdown("---")
+
     st.header("⚙️ Subnet Monitor")
     default_subnets_text = "\n".join(DEFAULT_CIDRS)
     subnets_input = st.text_area(
@@ -60,12 +86,18 @@ with st.sidebar:
 
     st.markdown("---")
     st.subheader("⏱️ Auto-Scan Timer")
-    auto_scan = st.checkbox("Enable Auto-Scan Timer", value=False)
+    auto_scan = st.checkbox("Enable Auto-Scan Timer", value=False, disabled=not is_admin_user)
     interval_minutes = st.number_input(
-        "Scan Interval (Minutes):", min_value=1, max_value=60, value=5
+        "Scan Interval (Minutes):", min_value=1, max_value=60, value=5, disabled=not is_admin_user
     )
 
-    manual_scan = st.button("🚀 Run Scan Now", type="primary", use_container_width=True)
+    manual_scan = st.button(
+        "🚀 Run Scan Now",
+        type="primary",
+        use_container_width=True,
+        disabled=not is_admin_user,
+    )
+    st.caption("🔒 Offline mode: no cloud lookups or external services.")
 
 # ----------------- FIX FOR AUTO-SCAN TRIGGER BUG -----------------
 # Ensure the scan is ONLY triggered when the timer ticks or when manual button is clicked.
@@ -84,10 +116,13 @@ timer_fired = auto_scan and (auto_tick > st.session_state["last_auto_tick"])
 if timer_fired:
     st.session_state["last_auto_tick"] = auto_tick
 
-should_run_scan = manual_scan or timer_fired
+should_run_scan = is_admin_user and (manual_scan or timer_fired)
 
 
 def execute_scan(target_cidrs):
+    if not is_admin_user:
+        st.error("Administrator role required to run scans.")
+        return
     if not target_cidrs:
         st.error("No valid subnets configured to scan.")
         return
@@ -147,11 +182,131 @@ if conflicts_count > 0:
         )
         st.dataframe(df_conflicts, use_container_width=True, hide_index=True)
 
+# ----------------- LOCAL SERVICES / LIVE CLIENTS -----------------
+
+
+def _listener_rows(snapshot):
+    return [
+        {
+            "Local Port": row["local_port"],
+            "Bind Address": row["local_address"],
+            "Exposure": row.get("exposure", ""),
+            "Process": row.get("process_name", ""),
+            "PID": row.get("pid", 0),
+        }
+        for row in snapshot.get("listeners", [])
+    ]
+
+
+def _client_rows(snapshot):
+    rows = []
+    for row in snapshot.get("clients", []):
+        rows.append(
+            {
+                "Local Port": row["local_port"],
+                "Remote IP": row["remote_address"],
+                "Remote Port": row["remote_port"],
+                "MAC": row.get("mac_address", ""),
+                "Vendor": row.get("vendor", ""),
+                "Device": row.get("device_name", ""),
+                "Process": row.get("process_name", ""),
+                "State": row["state"],
+            }
+        )
+    return rows
+
+
+@st.fragment(run_every=SESSION_REFRESH_SECONDS)
+def _live_services_fragment(port_filter):
+    if not auth.touch_session():
+        st.rerun()
+
+    snapshot = get_snapshot(get_device_index())
+    listeners = snapshot.get("listeners", [])
+    clients = snapshot.get("clients", [])
+    if port_filter:
+        listeners = [row for row in listeners if row["local_port"] == port_filter]
+        clients = [row for row in clients if row["local_port"] == port_filter]
+
+    st.caption(f"Live snapshot: {snapshot['timestamp']} (refreshes every {SESSION_REFRESH_SECONDS}s)")
+
+    st.markdown("**Listening TCP services on this PC**")
+    listener_rows = _listener_rows({"listeners": listeners})
+    if listener_rows:
+        st.dataframe(pd.DataFrame(listener_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("No matching listeners found.")
+
+    st.markdown("**Clients currently connected to local services**")
+    client_rows = _client_rows({"clients": clients})
+    if not client_rows:
+        st.info("No remote clients are connected right now.")
+        return
+
+    st.dataframe(pd.DataFrame(client_rows), use_container_width=True, hide_index=True)
+
+    # Persist a throttled history snapshot for the "known clients" view.
+    now = time.time()
+    last_persist = float(st.session_state.get("last_client_persist", 0))
+    if now - last_persist >= SERVICE_CLIENT_PERSIST_SECONDS:
+        record_service_clients(clients_for_storage({"clients": snapshot.get("clients", [])}))
+        st.session_state["last_client_persist"] = now
+
+    if is_admin_user:
+        labels = [
+            f"{row['local_port']} ← {row['remote_address']} "
+            f"({row.get('device_name') or row.get('vendor') or 'unknown device'})"
+            for row in clients
+        ]
+        selected = st.selectbox("Select a client to block", labels, key="block_client_select")
+        if st.button("⛔ Block selected client", key="block_client_button", type="secondary"):
+            row = clients[labels.index(selected)]
+            dashboard_port = int(st.get_option("server.port") or 8501)
+            if not row.get("remote_address"):
+                st.error("This client has no usable remote IP.")
+            elif row["local_port"] == dashboard_port:
+                st.error("Refusing to block the dashboard's own port. Use a different local port.")
+            elif not access_control.is_windows_admin():
+                st.error("Restart the dashboard as Administrator to apply firewall rules.")
+            else:
+                policy_id = create_access_policy(
+                    row.get("mac_address", ""),
+                    row["remote_address"],
+                    row["local_port"],
+                    note=f"Blocked from Services tab ({row.get('process_name', '')})",
+                )
+                policy = get_access_policy(policy_id)
+                if not policy:
+                    st.error("Could not create the access policy.")
+                else:
+                    ok, message = access_control.apply_policy(policy)
+                    set_access_policy_result(
+                        policy_id, access_control.rule_name(policy_id), "" if ok else message
+                    )
+                    log_event(
+                        "info" if ok else "error",
+                        "access",
+                        f"Block client {row['remote_address']} on port {row['local_port']}: "
+                        f"{'applied' if ok else message}",
+                        row.get("mac_address", ""),
+                        row["remote_address"],
+                        row["local_port"],
+                    )
+                    if ok:
+                        st.success(
+                            f"Blocked {row['remote_address']} on port {row['local_port']}."
+                        )
+                    else:
+                        st.error(message)
+
+
 # ----------------- TABS ARCHITECTURE -----------------
-tab_devices, tab_free, tab_tools, tab_maintenance = st.tabs([
+tab_devices, tab_services, tab_free, tab_tools, tab_access, tab_maintenance = st.tabs([
     "🖥️ Device Inventory & Remote Access",
+    "🔌 Services & Clients",
     "🟢 Available (Free) IPs",
     "🛠️ Network Admin Tools",
+    "⛔ Access Control",
     "📊 Reports & Maintenance",
 ])
 
@@ -169,7 +324,11 @@ with tab_devices:
         with col_s2:
             status_filter = st.selectbox("Filter Status:", ["All Devices", "Online Only", "Offline Only", "Has Credentials"])
         with col_s3:
-            mask_passwords = st.checkbox("🔒 Mask Passwords", value=True)
+            mask_passwords = st.checkbox(
+                "🔒 Mask Passwords", value=True, disabled=not is_admin_user
+            )
+        if not is_admin_user:
+            mask_passwords = True
 
         filtered_df = df_cached.copy()
 
@@ -199,6 +358,9 @@ with tab_devices:
             ]
 
         display_df = filtered_df.copy()
+        if not is_admin_user:
+            # Never send stored passwords to a viewer's browser, even in hidden columns.
+            display_df = display_df.drop(columns=["remote_password"], errors="ignore")
         if mask_passwords:
             display_df["display_password"] = display_df["remote_password"].apply(
                 lambda p: "••••••••" if (p and str(p).strip()) else ""
@@ -219,7 +381,7 @@ with tab_devices:
                 "hostname": st.column_config.TextColumn("NetBIOS Hostname", disabled=True),
                 "custom_name": st.column_config.TextColumn("Custom Display Name"),
                 "remote_user": st.column_config.TextColumn("Remote User"),
-                "remote_password": None if mask_passwords else st.column_config.TextColumn("Remote Password"),
+                "remote_password": None if (mask_passwords or not is_admin_user) else st.column_config.TextColumn("Remote Password"),
                 "display_password": st.column_config.TextColumn("Password (Masked)", disabled=True) if mask_passwords else None,
                 "notes": st.column_config.TextColumn("Notes / Location"),
                 "mac_address": st.column_config.TextColumn("MAC Address", disabled=True),
@@ -231,10 +393,11 @@ with tab_devices:
             hide_index=True,
             use_container_width=True,
             key="devices_editor",
+            disabled=not is_admin_user,
         )
 
         # Save Button
-        if st.button("💾 Save Credentials & Custom Names to Database", type="primary"):
+        if is_admin_user and st.button("💾 Save Credentials & Custom Names to Database", type="primary"):
             updated_count = 0
             for _, row in edited_df.iterrows():
                 # If masked, preserve existing password unless unmasked edit
@@ -293,6 +456,62 @@ with tab_devices:
                     )
     else:
         st.info("No records in cache yet. Click 'Run Scan Now' in the sidebar to discover devices.")
+
+
+# ----------------- TAB: SERVICES & LIVE CLIENTS -----------------
+with tab_services:
+    st.subheader("🔌 Local Services & Connected Clients")
+    st.caption(
+        "See which apps on this PC are listening, and which LAN devices are connected to them. "
+        "Remote IPs are matched to MAC addresses through the local ARP cache."
+    )
+
+    s_col1, s_col2 = st.columns([1, 3])
+    with s_col1:
+        port_filter_input = st.number_input(
+            "Filter local port (0 = all)",
+            min_value=0,
+            max_value=65535,
+            value=0,
+            step=1,
+            help="Use 8080 to focus on a specific hosted app.",
+        )
+    with s_col2:
+        st.info(
+            "Blocking requires the dashboard to run as Administrator and only blocks traffic "
+            "to or from this PC. Existing TCP sessions may survive until they close.",
+            icon="ℹ️",
+        )
+
+    port_filter = int(port_filter_input) or None
+    _live_services_fragment(port_filter)
+
+    st.markdown("---")
+    with st.expander("📜 Known client history (persisted)"):
+        df_known = get_known_service_clients(port_filter)
+        if df_known.empty:
+            st.info("No client history recorded yet.")
+        else:
+            display_known = df_known.rename(
+                columns={
+                    "local_port": "Local Port",
+                    "remote_ip": "Remote IP",
+                    "mac_address": "MAC",
+                    "process_name": "Process",
+                    "device_name": "Known Device",
+                    "vendor": "Vendor",
+                    "first_seen": "First Seen",
+                    "last_seen": "Last Seen",
+                }
+            )
+            st.dataframe(display_known, use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Export client history (CSV)",
+                data=df_known.to_csv(index=False).encode("utf-8"),
+                file_name=f"service_clients_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
 
 
 # ----------------- TAB 2: AVAILABLE (FREE) IPS -----------------
@@ -406,16 +625,269 @@ with tab_tools:
                 st.code(res["output"], language="text")
 
 
+# ----------------- TAB: ACCESS CONTROL -----------------
+with tab_access:
+    st.subheader("⛔ Access Control (Windows Firewall)")
+    st.caption(
+        "Policies block a remote device from reaching a local TCP port, or all local ports. "
+        "Rules are stored in SQLite and applied with Windows Firewall."
+    )
+
+    windows_admin = access_control.is_windows_admin()
+    if not windows_admin:
+        st.warning(
+            "The dashboard is not running as Administrator. Policy actions are read-only. "
+            "Start Streamlit from an elevated terminal to apply or remove firewall rules.",
+            icon="🔒",
+        )
+    if not is_admin_user:
+        st.info("Viewer role: access-control changes require an administrator account.", icon="👤")
+
+    policies_df = list_access_policies()
+
+    with st.expander("➕ Create a policy manually"):
+        with st.form("manual_policy_form"):
+            policy_ip = st.text_input("Remote IP", placeholder="192.168.1.50")
+            policy_port = st.number_input(
+                "Local port (0 = all local ports)", min_value=0, max_value=65535, value=8080
+            )
+            policy_note = st.text_input("Note", placeholder="Optional reason")
+            create_policy_submit = st.form_submit_button("Create policy", type="primary")
+        if create_policy_submit:
+            port_value = int(policy_port) or None
+            ok, message = access_control.validate_policy(policy_ip, port_value)
+            if not ok:
+                st.error(message)
+            else:
+                policy_id = create_access_policy(
+                    "", policy_ip.strip(), port_value, note=policy_note
+                )
+                policy = get_access_policy(policy_id)
+                if policy and windows_admin:
+                    ok, message = access_control.apply_policy(policy)
+                    set_access_policy_result(
+                        policy_id, access_control.rule_name(policy_id), "" if ok else message
+                    )
+                    log_event(
+                        "info" if ok else "error",
+                        "access",
+                        f"Manual policy #{policy_id} created: {'applied' if ok else message}",
+                        "",
+                        policy_ip.strip(),
+                        port_value,
+                    )
+                    if ok:
+                        st.success(f"Policy #{policy_id} created and applied.")
+                    else:
+                        st.error(message)
+                else:
+                    st.info(
+                        f"Policy #{policy_id} saved. It will be applied when the dashboard runs as Administrator."
+                    )
+                st.rerun()
+
+    st.markdown("#### Stored policies")
+    if policies_df.empty:
+        st.info("No policies yet. Use the Services tab to block a connected client.")
+    else:
+        display_policies = policies_df.rename(
+            columns={
+                "id": "ID",
+                "mac_address": "MAC",
+                "ip_address": "Remote IP",
+                "port": "Local Port",
+                "direction": "Direction",
+                "enabled": "Desired",
+                "rule_name": "Rule",
+                "note": "Note",
+                "created_at": "Created",
+                "updated_at": "Updated",
+                "last_error": "Last Error",
+            }
+        )
+        st.dataframe(display_policies, use_container_width=True, hide_index=True)
+
+        policy_labels = {
+            f"#{int(row.id)} — {access_control.describe_policy(row._asdict() if hasattr(row, '_asdict') else row.to_dict())}": int(row.id)
+            for row in policies_df.itertuples(index=False)
+        }
+        selected_label = st.selectbox("Select policy", list(policy_labels.keys()), key="access_policy_select")
+        selected_policy_id = policy_labels[selected_label]
+        selected_policy = get_access_policy(selected_policy_id)
+
+        if selected_policy:
+            pc1, pc2, pc3 = st.columns(3)
+            with pc1:
+                if st.button(
+                    "✅ Apply / re-apply",
+                    key="access_apply",
+                    disabled=not (is_admin_user and windows_admin),
+                    use_container_width=True,
+                ):
+                    ok, message = access_control.apply_policy(selected_policy)
+                    set_access_policy_result(
+                        selected_policy_id,
+                        access_control.rule_name(selected_policy_id),
+                        "" if ok else message,
+                    )
+                    if ok:
+                        set_access_policy_enabled(selected_policy_id, True)
+                    log_event(
+                        "info" if ok else "error",
+                        "access",
+                        f"Policy #{selected_policy_id} applied: {'ok' if ok else message}",
+                        str(selected_policy.get("mac_address", "")),
+                        str(selected_policy.get("ip_address", "")),
+                        selected_policy.get("port"),
+                    )
+                    st.rerun()
+            with pc2:
+                if st.button(
+                    "🟢 Disable & remove",
+                    key="access_disable",
+                    disabled=not (is_admin_user and windows_admin),
+                    use_container_width=True,
+                ):
+                    ok, message = access_control.remove_policy(selected_policy_id)
+                    set_access_policy_enabled(selected_policy_id, False)
+                    set_access_policy_result(
+                        selected_policy_id, "", "" if ok else message
+                    )
+                    log_event(
+                        "info" if ok else "error",
+                        "access",
+                        f"Policy #{selected_policy_id} removed: {'ok' if ok else message}",
+                        str(selected_policy.get("mac_address", "")),
+                        str(selected_policy.get("ip_address", "")),
+                        selected_policy.get("port"),
+                    )
+                    st.rerun()
+            with pc3:
+                if st.button(
+                    "🗑️ Delete policy",
+                    key="access_delete",
+                    disabled=not (is_admin_user and windows_admin),
+                    use_container_width=True,
+                ):
+                    ok, message = access_control.remove_policy(selected_policy_id)
+                    if not ok:
+                        st.error(f"Firewall rule was not removed; policy kept. {message}")
+                    else:
+                        delete_access_policy(selected_policy_id)
+                        log_event(
+                            "info",
+                            "access",
+                            f"Policy #{selected_policy_id} deleted.",
+                            str(selected_policy.get("mac_address", "")),
+                            str(selected_policy.get("ip_address", "")),
+                            selected_policy.get("port"),
+                        )
+                        st.rerun()
+
+    st.markdown("---")
+    st.markdown("#### Maintenance")
+    mc1, mc2 = st.columns(2)
+    with mc1:
+        if st.button(
+            "🔄 Reconcile all enabled policies",
+            disabled=not (is_admin_user and windows_admin),
+            use_container_width=True,
+        ):
+            applied = 0
+            failed = 0
+            device_index = get_device_index()
+            for policy in get_enabled_access_policies():
+                mac = str(policy.get("mac_address") or "")
+                if mac:
+                    current_ip = device_index.get("by_mac", {}).get(mac, {}).get("current_ip")
+                    if current_ip and current_ip != policy.get("ip_address"):
+                        update_access_policy_ip(int(policy["id"]), current_ip)
+                        policy["ip_address"] = current_ip
+                ok, message = access_control.apply_policy(policy)
+                set_access_policy_result(
+                    int(policy["id"]),
+                    access_control.rule_name(int(policy["id"])),
+                    "" if ok else message,
+                )
+                applied += 1 if ok else 0
+                failed += 0 if ok else 1
+            log_event("info", "access", f"Reconcile complete: {applied} applied, {failed} failed.")
+            if failed:
+                st.warning(f"Applied {applied} policy(ies); {failed} failed. Check the table.")
+            else:
+                st.success(f"Applied {applied} policy(ies).")
+            st.rerun()
+    with mc2:
+        confirm_remove = st.checkbox("I understand this removes every NetInv firewall rule.", key="confirm_remove_all")
+        if st.button(
+            "🧹 Remove all NetInv rules",
+            disabled=not (is_admin_user and windows_admin and confirm_remove),
+            use_container_width=True,
+        ):
+            ok, message = access_control.remove_all_managed_rules()
+            if ok:
+                for policy in get_enabled_access_policies():
+                    set_access_policy_enabled(int(policy["id"]), False)
+                log_event("warning", "access", "Removed all NetInv firewall rules.")
+                st.success("All NetInv firewall rules removed.")
+            else:
+                st.error(message)
+            st.rerun()
+
+    with st.expander("🛡️ Managed Windows Firewall rules"):
+        managed = access_control.list_managed_rules()
+        if managed:
+            st.write(managed)
+        else:
+            st.caption("No NetInv rules are currently present (or the app is not elevated).")
+
+    st.markdown("---")
+    st.markdown("#### Audit log")
+    df_events = get_recent_events(50)
+    if df_events.empty:
+        st.caption("No events recorded yet.")
+    else:
+        st.dataframe(
+            df_events.rename(
+                columns={
+                    "ts": "Time",
+                    "level": "Level",
+                    "category": "Category",
+                    "message": "Message",
+                    "mac_address": "MAC",
+                    "ip_address": "IP",
+                    "port": "Port",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
 # ----------------- TAB 4: REPORTS & MAINTENANCE -----------------
 with tab_maintenance:
     st.subheader("📊 Executive Reports & Maintenance")
 
     st.markdown("#### 📥 Export Network Inventory")
+    include_credentials = False
+    if is_admin_user:
+        include_credentials = st.checkbox(
+            "🔑 Include plaintext passwords in exports",
+            value=False,
+            help="Leave this off unless you really need the credentials in the exported file.",
+        )
+    else:
+        st.caption("Passwords are always redacted for viewer accounts.")
+
     exp_col1, exp_col2, exp_col3 = st.columns(3)
 
     with exp_col1:
         # Microsoft Word (.docx) Landscape
-        word_buf = generate_word_report(df_cached, subnets_input.replace("\n", ", "))
+        word_buf = generate_word_report(
+            df_cached,
+            subnets_input.replace("\n", ", "),
+            include_credentials=include_credentials,
+        )
         st.download_button(
             label="📄 Export Word (.docx Landscape)",
             data=word_buf,
@@ -426,7 +898,12 @@ with tab_maintenance:
 
     with exp_col2:
         # Microsoft Excel (.xlsx) Formatted
-        excel_buf = generate_excel_report(df_cached, df_free, subnets_input.replace("\n", ", "))
+        excel_buf = generate_excel_report(
+            df_cached,
+            df_free,
+            subnets_input.replace("\n", ", "),
+            include_credentials=include_credentials,
+        )
         st.download_button(
             label="📊 Export Excel (.xlsx Styled)",
             data=excel_buf,
@@ -437,7 +914,10 @@ with tab_maintenance:
 
     with exp_col3:
         # CSV Export
-        dev_csv = df_cached.to_csv(index=False).encode("utf-8")
+        export_df = df_cached.copy()
+        if not include_credentials and "remote_password" in export_df.columns:
+            export_df["remote_password"] = "••••••••"
+        dev_csv = export_df.to_csv(index=False).encode("utf-8")
         st.download_button(
             label="📑 Export Devices (.csv)",
             data=dev_csv,
@@ -453,7 +933,11 @@ with tab_maintenance:
     with clean_col1:
         st.write("**Prune Stale Offline Devices**")
         prune_days = st.selectbox("Prune devices offline for more than:", [30, 60, 90, 180], index=0)
-        if st.button("🗑️ Prune Stale Devices", type="secondary"):
+        if st.button(
+            "🗑️ Prune Stale Devices",
+            type="secondary",
+            disabled=not is_admin_user,
+        ):
             deleted_count = prune_offline_devices(days=prune_days)
             st.success(f"Pruned {deleted_count} stale devices from database.")
             st.rerun()
@@ -466,8 +950,102 @@ with tab_maintenance:
                 for _, r in df_cached.iterrows()
             ]
             selected_dev_to_delete = st.selectbox("Choose Device to Delete:", mac_options)
-            if st.button("❌ Delete Selected Device", type="secondary"):
+            if st.button(
+                "❌ Delete Selected Device",
+                type="secondary",
+                disabled=not is_admin_user,
+            ):
                 selected_mac = selected_dev_to_delete.split(" - ")[0]
                 delete_devices([selected_mac])
                 st.success(f"Device {selected_mac} deleted.")
                 st.rerun()
+
+    st.markdown("---")
+    st.markdown("#### 👥 Local Users")
+    if not is_admin_user:
+        st.info("Only administrators can manage local user accounts.")
+    else:
+        users = auth.list_users()
+        if users:
+            st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No users found.")
+
+        with st.expander("➕ Create user"):
+            with st.form("create_user_form"):
+                new_username = st.text_input("Username", key="new_user_name")
+                new_password = st.text_input("Password", type="password", key="new_user_password")
+                new_role = st.selectbox("Role", ["viewer", "admin"], key="new_user_role")
+                create_submit = st.form_submit_button("Create user", type="primary")
+            if create_submit:
+                ok, message = auth.create_user(new_username, new_password, new_role)
+                if ok:
+                    st.success(f"User '{new_username.strip().lower()}' created.")
+                    st.rerun()
+                else:
+                    st.error(message)
+
+        if users:
+            with st.expander("🔑 Reset password / enable or disable"):
+                usernames = [str(user["username"]) for user in users]
+                selected_username = st.selectbox("Account", usernames, key="manage_user_select")
+                reset_password = st.text_input(
+                    "New password", type="password", key="reset_user_password"
+                )
+                user_record = next(
+                    (user for user in users if user["username"] == selected_username), {}
+                )
+                uc1, uc2 = st.columns(2)
+                with uc1:
+                    if st.button("Reset password", key="reset_user_button", use_container_width=True):
+                        ok, message = auth.admin_reset_password(
+                            selected_username, reset_password
+                        )
+                        if ok:
+                            st.success(f"Password reset for '{selected_username}'.")
+                        else:
+                            st.error(message)
+                with uc2:
+                    toggle_label = (
+                        "Enable account" if int(user_record.get("disabled") or 0) else "Disable account"
+                    )
+                    if st.button(
+                        toggle_label,
+                        key="toggle_user_button",
+                        use_container_width=True,
+                        disabled=selected_username == current_user.get("username"),
+                    ):
+                        ok, message = auth.set_user_disabled(
+                            selected_username, not bool(int(user_record.get("disabled") or 0))
+                        )
+                        if ok:
+                            st.success(message or "Account updated.")
+                            st.rerun()
+                        else:
+                            st.error(message)
+
+        with st.expander("🔒 Change my password"):
+            with st.form("change_my_password_form"):
+                current_password = st.text_input(
+                    "Current password", type="password", key="current_password"
+                )
+                new_password_1 = st.text_input(
+                    "New password", type="password", key="change_password_1"
+                )
+                new_password_2 = st.text_input(
+                    "Confirm new password", type="password", key="change_password_2"
+                )
+                change_submit = st.form_submit_button("Change password", type="primary")
+            if change_submit:
+                if new_password_1 != new_password_2:
+                    st.error("New passwords do not match.")
+                else:
+                    ok, message = auth.change_password(
+                        str(current_user.get("username", "")),
+                        current_password,
+                        new_password_1,
+                    )
+                    if ok:
+                        st.success("Password changed.")
+                    else:
+                        st.error(message)

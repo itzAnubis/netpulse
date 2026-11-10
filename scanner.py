@@ -12,6 +12,7 @@ from config import (
     PING_TIMEOUT_MS,
 )
 from oui import lookup_vendor
+from utils import normalize_mac
 
 
 async def _ping_host(ip: str, sem: asyncio.Semaphore) -> None:
@@ -53,13 +54,6 @@ async def resolve_windows_name(ip: str) -> str:
         return host
     except Exception:
         return "Unknown / Non-Windows"
-
-
-def normalize_mac(mac: str) -> str:
-    clean = "".join(c for c in mac if c.isalnum()).lower()
-    if len(clean) == 12:
-        return "-".join(clean[i : i + 2] for i in range(0, 12, 2))
-    return mac.strip().lower().replace(":", "-")
 
 
 def read_arp_cache() -> Dict[str, str]:
