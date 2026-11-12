@@ -7,6 +7,9 @@ service monitoring, and Windows Firewall based client blocking.
 
 - Concurrent ping/ARP discovery across multiple subnets.
 - Device inventory with vendor lookup, credentials, notes, and IP history.
+- **Overview dashboard**: KPI cards, per-subnet utilization, vendor makeup,
+  needs-attention checks, recent discoveries/clients/events, and an admin
+  firewall/account panel.
 - Free-IP tracking and IP-conflict detection.
 - **Local Services & Clients**: see which TCP ports this PC listens on and
   which LAN devices are connected to them, including MAC/vendor/process.
@@ -87,6 +90,11 @@ Limitations:
 ```powershell
 python -m pytest -q
 ```
+
+`tests/test_app_e2e.py` drives the full app with Streamlit's `AppTest`
+(first-run setup, login/lockout, dashboard as admin and viewer, scan gating)
+against an isolated temporary database. No network, PowerShell, or firewall
+calls are made by the tests.
 
 ## Notes
 

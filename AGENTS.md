@@ -27,9 +27,11 @@ Windows-only Streamlit dashboard for LAN inventory, credentials, local service m
 
 ## Streamlit flow
 - Every rerun re-executes all of `app.py`; `init_db()` and `auth.require_login()` run before the sidebar/tabs. Tabs share module-level state; `execute_scan()` reads the sidebar's `valid_nets` global.
+- The first tab is a read-only Overview dashboard fed by `db.get_inventory_summary()`, `get_subnet_utilization()`, `get_policy_summary()`, `get_recent_discoveries()`, `get_service_activity()`, `get_login_attempts()`. It must not trigger scans or firewall calls. The Services fragment stores its snapshot in `st.session_state["live_snapshot"]` for the dashboard to reuse instead of calling PowerShell twice.
 - Scans fire only on "Run Scan Now" or an autorefresh tick, gated by `st.session_state["last_auto_tick"]`. Do not add scan triggers to ordinary widget edits/searches.
 - The Services tab uses `@st.fragment(run_every=5)` for live listeners/clients; don't move DB writes or firewall calls to module top level.
 - The `st.data_editor` save loops over the currently filtered rows only, so saving with a filter active skips filtered-out devices.
+- Viewer frames drop `remote_password`; mask passwords from `filtered_df`, not the trimmed `display_df`, or viewers hit a KeyError.
 
 ## Data layer
 - `devices_cache.db` (repo root) is the live inventory and stores remote credentials in plaintext. It is gitignored; do not delete, regenerate, or commit it.

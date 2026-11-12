@@ -18,8 +18,14 @@ from db import (
     get_cached_free_ips,
     get_device_index,
     get_enabled_access_policies,
+    get_inventory_summary,
     get_known_service_clients,
+    get_login_attempts,
+    get_policy_summary,
+    get_recent_discoveries,
     get_recent_events,
+    get_service_activity,
+    get_subnet_utilization,
     init_db,
     list_access_policies,
     log_event,
@@ -59,6 +65,23 @@ current_user = auth.current_user() or {}
 is_admin_user = auth.is_admin()
 
 st.title("🌐 Network Device Inventory & Remote Access Assistant")
+
+
+def _humanize_age(timestamp: str) -> str:
+    """Returns a compact age such as '12m', '5h', or '3d' for a local timestamp."""
+    try:
+        then = datetime.strptime(str(timestamp), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return "unknown"
+    seconds = int((datetime.now() - then).total_seconds())
+    if seconds < 60:
+        return "just now" if seconds < 0 else f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
 
 # ----------------- SIDEBAR -----------------
 with st.sidebar:
@@ -156,32 +179,6 @@ df_cached = get_all_devices()
 df_free = get_cached_free_ips()
 df_conflicts = detect_ip_conflicts()
 
-total_devices = len(df_cached)
-online_count = (df_cached["status"] == "Online").sum() if not df_cached.empty else 0
-offline_count = (df_cached["status"] == "Offline").sum() if not df_cached.empty else 0
-total_free_ips = len(df_free)
-conflicts_count = len(df_conflicts)
-
-# Summary KPI Cards
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("📦 Tracked Devices", total_devices)
-m2.metric("🟢 Online Now", online_count)
-m3.metric("🔴 Offline", offline_count)
-m4.metric("🆓 Available Free IPs", total_free_ips)
-m5.metric(
-    "⚠️ IP Conflicts",
-    conflicts_count,
-    delta="- Conflict Detected" if conflicts_count > 0 else "Normal",
-    delta_color="inverse" if conflicts_count > 0 else "off",
-)
-
-if conflicts_count > 0:
-    with st.expander("🚨 **CRITICAL: IP Conflicts Detected on the Network**", expanded=True):
-        st.error(
-            "The following IP addresses are claimed by multiple distinct MAC addresses at the same time!"
-        )
-        st.dataframe(df_conflicts, use_container_width=True, hide_index=True)
-
 # ----------------- LOCAL SERVICES / LIVE CLIENTS -----------------
 
 
@@ -222,6 +219,7 @@ def _live_services_fragment(port_filter):
         st.rerun()
 
     snapshot = get_snapshot(get_device_index())
+    st.session_state["live_snapshot"] = snapshot
     listeners = snapshot.get("listeners", [])
     clients = snapshot.get("clients", [])
     if port_filter:
@@ -301,7 +299,8 @@ def _live_services_fragment(port_filter):
 
 
 # ----------------- TABS ARCHITECTURE -----------------
-tab_devices, tab_services, tab_free, tab_tools, tab_access, tab_maintenance = st.tabs([
+tab_dashboard, tab_devices, tab_services, tab_free, tab_tools, tab_access, tab_maintenance = st.tabs([
+    "📊 Overview",
     "🖥️ Device Inventory & Remote Access",
     "🔌 Services & Clients",
     "🟢 Available (Free) IPs",
@@ -309,6 +308,334 @@ tab_devices, tab_services, tab_free, tab_tools, tab_access, tab_maintenance = st
     "⛔ Access Control",
     "📊 Reports & Maintenance",
 ])
+
+
+# ----------------- TAB 0: OVERVIEW DASHBOARD -----------------
+with tab_dashboard:
+    st.subheader("📊 Network Overview")
+    summary = get_inventory_summary()
+    utilization_df = get_subnet_utilization()
+    policy_summary = get_policy_summary()
+    discoveries_df = get_recent_discoveries(7)
+    service_activity_df = get_service_activity(8)
+    dashboard_events_df = get_recent_events(10)
+
+    total_devices = int(summary["total_devices"])
+    online_count = int(summary["online"])
+    offline_count = int(summary["offline"])
+    conflicts_count = len(df_conflicts)
+    last_scan = str(summary.get("last_scan") or "")
+
+    dashboard_admin = access_control.is_windows_admin()
+    stale_scan = False
+    if last_scan:
+        try:
+            stale_scan = (
+                datetime.now() - datetime.strptime(last_scan, "%Y-%m-%d %H:%M:%S")
+            ).total_seconds() > 86400
+        except ValueError:
+            stale_scan = False
+
+    status_parts = [
+        f"👤 **{current_user.get('username', '')}** ({current_user.get('role', '')})",
+        f"🛡️ Firewall: {'**elevated**' if dashboard_admin else '**read-only** (not elevated)'}",
+    ]
+    if last_scan:
+        age_text = _humanize_age(last_scan)
+        if age_text != "just now":
+            age_text = f"{age_text} ago"
+        status_parts.append(f"🕒 Last scan: **{last_scan}** ({age_text})")
+    else:
+        status_parts.append("🕒 Last scan: **never**")
+    st.markdown(" · ".join(status_parts))
+
+    if not last_scan:
+        st.info("Run **🚀 Run Scan Now** in the sidebar to populate the dashboard.")
+    elif stale_scan:
+        st.warning(
+            f"The inventory is {_humanize_age(last_scan)} old. Run a scan for current data.",
+            icon="⏳",
+        )
+
+    # KPI cards
+    online_pct = round((online_count / total_devices) * 100, 1) if total_devices else 0.0
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("📦 Tracked Devices", total_devices)
+    k2.metric(
+        "🟢 Online Now",
+        online_count,
+        delta=f"{online_pct}% of inventory",
+        delta_color="off",
+    )
+    k3.metric("🔴 Offline", offline_count)
+    k4.metric("🆓 Available Free IPs", len(df_free))
+
+    k5, k6, k7, k8 = st.columns(4)
+    k5.metric(
+        "⚠️ IP Conflicts",
+        conflicts_count,
+        delta="Action needed" if conflicts_count else "None",
+        delta_color="inverse" if conflicts_count else "off",
+    )
+    k6.metric(
+        "⛔ Enabled Policies",
+        policy_summary["enabled"],
+        delta=f"{policy_summary['applied']} applied",
+        delta_color="off",
+    )
+    k7.metric(
+        "🔑 Devices With Credentials",
+        summary["with_credentials"],
+        delta=f"{summary['missing_credentials']} missing",
+        delta_color="off",
+    )
+    k8.metric("🆕 New in 24h", summary["new_24h"])
+
+    if conflicts_count > 0:
+        with st.expander("🚨 **CRITICAL: IP Conflicts Detected on the Network**", expanded=True):
+            st.error(
+                "The following IP addresses are claimed by multiple distinct MAC addresses at the same time!"
+            )
+            st.dataframe(df_conflicts, width="stretch", hide_index=True)
+
+    # Network health
+    st.markdown("---")
+    health_left, health_right = st.columns(2)
+    with health_left:
+        st.markdown("##### 🧮 Subnet Utilization")
+        if utilization_df.empty:
+            st.caption("No subnet data yet. Run a scan to populate used/free address counts.")
+        else:
+            st.dataframe(
+                utilization_df.rename(
+                    columns={
+                        "subnet": "Subnet",
+                        "used": "Used",
+                        "free": "Free",
+                        "total": "Total",
+                        "pct_used": "% Used",
+                        "last_checked": "Last Scanned",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+            st.caption(
+                "Used counts include every IP recorded in the inventory, even addresses last held by offline devices."
+            )
+            st.bar_chart(
+                utilization_df.set_index("subnet")[["used", "free"]],
+                horizontal=True,
+                height=220,
+            )
+
+    with health_right:
+        st.markdown("##### 🏷️ Device Makeup")
+        if df_cached.empty:
+            st.caption("No devices discovered yet.")
+        else:
+            vendor_series = (
+                df_cached["vendor"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .replace({"": "Unknown", "Generic Device": "Unknown"})
+            )
+            vendor_counts = vendor_series.value_counts()
+            if len(vendor_counts) > 8:
+                top_vendors = vendor_counts.head(8).copy()
+                top_vendors.loc["Other"] = int(vendor_counts.iloc[8:].sum())
+                vendor_counts = top_vendors
+            st.caption(f"{summary['vendor_count']} distinct vendors detected")
+            st.bar_chart(vendor_counts.rename("Devices"), height=240)
+            st.bar_chart(
+                df_cached["status"].value_counts().rename("Devices"),
+                horizontal=True,
+                height=120,
+            )
+
+    # Needs attention
+    st.markdown("---")
+    st.markdown("##### 🚩 Needs Attention")
+    attention_rows = []
+
+    def _attention_row(area, count, where):
+        attention_rows.append(
+            {
+                "Status": "⚠️" if int(count) else "✅",
+                "Check": area,
+                "Count": int(count),
+                "Where to fix": where,
+            }
+        )
+
+    _attention_row(
+        "IP conflicts (one IP claimed by multiple MACs)",
+        conflicts_count,
+        "Conflict table above / Device Inventory",
+    )
+    _attention_row(
+        "Firewall policies reporting an error",
+        policy_summary["failed"],
+        "⛔ Access Control",
+    )
+    _attention_row(
+        "Devices offline longer than 30 days",
+        summary["stale_offline_30d"],
+        "📊 Reports & Maintenance → Prune",
+    )
+    _attention_row(
+        "Devices without vendor information",
+        summary["missing_vendor"],
+        "🖥️ Device Inventory",
+    )
+    _attention_row(
+        "Devices without a hostname or custom name",
+        summary["missing_hostname"],
+        "🖥️ Device Inventory → Custom Display Name",
+    )
+    _attention_row(
+        "Devices without stored remote credentials",
+        summary["missing_credentials"],
+        "🖥️ Device Inventory → Remote User/Password",
+    )
+    _attention_row(
+        "Inventory older than 24 hours",
+        1 if stale_scan else 0,
+        "Sidebar → Run Scan Now",
+    )
+    _attention_row(
+        "Dashboard not elevated (firewall changes disabled)",
+        0 if dashboard_admin else 1,
+        "Start with run_server_admin.vbs",
+    )
+    st.dataframe(pd.DataFrame(attention_rows), width="stretch", hide_index=True)
+
+    # Recent activity
+    st.markdown("---")
+    st.markdown("##### 🕒 Recent Activity")
+    activity_left, activity_right = st.columns(2)
+    with activity_left:
+        st.markdown("**Newly discovered devices (7 days)**")
+        if discoveries_df.empty:
+            st.caption("No devices were first seen in the last 7 days.")
+        else:
+            st.dataframe(
+                discoveries_df.rename(
+                    columns={
+                        "mac_address": "MAC",
+                        "ip_address": "IP",
+                        "hostname": "Hostname",
+                        "vendor": "Vendor",
+                        "custom_name": "Custom Name",
+                        "status": "Status",
+                        "first_seen": "First Seen",
+                        "last_seen": "Last Seen",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+        snapshot = st.session_state.get("live_snapshot")
+        if isinstance(snapshot, dict):
+            st.caption(
+                f"🔌 Live services at {snapshot.get('timestamp', '')}: "
+                f"{len(snapshot.get('listeners', []))} listener(s), "
+                f"{len(snapshot.get('clients', []))} client(s). See the Services tab."
+            )
+        else:
+            st.caption(
+                "🔌 Live listeners and clients appear here after the Services tab refreshes."
+            )
+
+    with activity_right:
+        st.markdown("**Busiest local service ports**")
+        if service_activity_df.empty:
+            st.caption("No client history recorded yet.")
+        else:
+            st.dataframe(
+                service_activity_df.rename(
+                    columns={
+                        "local_port": "Local Port",
+                        "process_name": "Process",
+                        "client_count": "Clients",
+                        "last_seen": "Last Seen",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+    st.markdown("**Recent audit events**")
+    if dashboard_events_df.empty:
+        st.caption("No events recorded yet.")
+    else:
+        st.dataframe(
+            dashboard_events_df.rename(
+                columns={
+                    "ts": "Time",
+                    "level": "Level",
+                    "category": "Category",
+                    "message": "Message",
+                    "mac_address": "MAC",
+                    "ip_address": "IP",
+                    "port": "Port",
+                }
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+
+    # Admin-only section
+    if is_admin_user:
+        st.markdown("---")
+        st.markdown("##### 🔐 Firewall & Accounts (admin)")
+        p1, p2, p3, p4, p5 = st.columns(5)
+        p1.metric("Policies", policy_summary["total"])
+        p2.metric("Enabled", policy_summary["enabled"])
+        p3.metric("Applied", policy_summary["applied"])
+        p4.metric("Failed", policy_summary["failed"])
+        p5.metric("Disabled", policy_summary["disabled"])
+
+        users_df = pd.DataFrame(auth.list_users())
+        if users_df.empty:
+            st.caption("No local users found.")
+        else:
+            st.dataframe(
+                users_df.rename(
+                    columns={
+                        "username": "Username",
+                        "role": "Role",
+                        "disabled": "Disabled",
+                        "created_at": "Created",
+                        "last_login": "Last Login",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+        attempts_df = get_login_attempts()
+        if not attempts_df.empty:
+            st.caption("Failed sign-in counters")
+            st.dataframe(
+                attempts_df.rename(
+                    columns={
+                        "username": "Username",
+                        "failures": "Failures",
+                        "locked_until": "Locked Until",
+                        "last_failure": "Last Failure",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+    else:
+        st.caption(
+            "🔐 Firewall policy and local account details are visible to administrator accounts."
+        )
+
 
 
 # ----------------- TAB 1: DEVICE INVENTORY & REMOTE CREDENTIALS -----------------
@@ -362,7 +689,13 @@ with tab_devices:
             # Never send stored passwords to a viewer's browser, even in hidden columns.
             display_df = display_df.drop(columns=["remote_password"], errors="ignore")
         if mask_passwords:
-            display_df["display_password"] = display_df["remote_password"].apply(
+            # Viewer frames no longer carry remote_password, so mask from the source frame.
+            password_values = (
+                filtered_df["remote_password"]
+                if "remote_password" in filtered_df.columns
+                else pd.Series("", index=filtered_df.index, dtype=object)
+            )
+            display_df["display_password"] = password_values.apply(
                 lambda p: "••••••••" if (p and str(p).strip()) else ""
             )
         else:
