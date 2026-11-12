@@ -6,16 +6,37 @@ service monitoring, and Windows Firewall based client blocking.
 ## Features
 
 - Concurrent ping/ARP discovery across multiple subnets.
-- Device inventory with vendor lookup, credentials, notes, and IP history.
+- Device inventory with vendor lookup, credentials, notes, tags, and IP history.
+- **Device Inspector**: per-device IP history, audit events, and one-click
+  Ping / Wake-on-LAN / port audit; copy or generate strong passwords.
+- **Bulk actions**: wake, ping, and tag multiple devices at once.
 - **Overview dashboard**: KPI cards, per-subnet utilization, vendor makeup,
-  needs-attention checks, recent discoveries/clients/events, and an admin
+  needs-attention checks, recent discoveries/clients/events, a "changes at last
+  scan" panel (new/online/offline/IP-change/renamed), and an admin
   firewall/account panel.
-- Free-IP tracking and IP-conflict detection.
+- Free-IP tracking and IP-conflict detection, plus a per-subnet **IP map**
+  heatmap (device / free / gateway / untracked cells).
+- **Device Inspector**: per-device IP history, status strip over recent scans
+  (uptime %), audit events, one-click Ping / Wake-on-LAN / port audit, and
+  password reveal/generate.
+- **Bulk actions**: wake, ping, and tag multiple filtered devices at once.
 - **Local Services & Clients**: see which TCP ports this PC listens on and
   which LAN devices are connected to them, including MAC/vendor/process.
 - **Access Control**: block a connected client from a local port (or all local
-  ports) with Windows Firewall, and re-enable it later.
+  ports) with Windows Firewall, re-enable it later, see desired-vs-actual
+  **drift state** per policy, fix drift with one click, optionally
+  auto-reconcile on elevated session start, and one-click block templates for
+  unconfirmed devices.
+- **Latency Proximity Map**: measures RTT/jitter/hop profiles per device from
+  this PC, clusters devices with similar profiles (usually = same switch or
+  access point), and draws a **node-link graph**: devices → switch/AP hubs →
+  subnet router, with dashed closest-latency (k-NN) links between devices.
+  A device tagged `ap`/`router`/`switch` becomes the real hub for its group.
+  Pan/zoom interactive; group tables and per-device k-nearest neighbours below.
 - Word/Excel/CSV reports; passwords are redacted unless explicitly included.
+  CSV device import (same format as the export) with MAC validation.
+- One-click **database backup/restore** (VACUUM INTO copies under `backups/`)
+  and audit event log filtering/pruning.
 - Fully offline: no OIDC, no cloud APIs, no runtime downloads.
 - Local username/password login with admin and viewer roles.
 

@@ -1,14 +1,22 @@
 import asyncio
+import ipaddress
 from datetime import datetime
+import secrets
 import time
+import winsound
+import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 import access_control
 import auth
-from config import DEFAULT_CIDRS, SERVICE_CLIENT_PERSIST_SECONDS, SESSION_REFRESH_SECONDS
+from config import BASE_DIR, DEFAULT_CIDRS, SERVICE_CLIENT_PERSIST_SECONDS, SESSION_REFRESH_SECONDS
 from db import (
+    append_device_tags,
+    compute_scan_diff,
+    confirm_device,
     create_access_policy,
     delete_access_policy,
     delete_devices,
@@ -16,29 +24,44 @@ from db import (
     get_access_policy,
     get_all_devices,
     get_cached_free_ips,
+    get_device_detail,
     get_device_index,
     get_enabled_access_policies,
     get_inventory_summary,
     get_known_service_clients,
+    get_latest_latency_snapshot,
     get_login_attempts,
     get_policy_summary,
     get_recent_discoveries,
     get_recent_events,
     get_service_activity,
+    get_setting,
+    get_setting_int,
+    get_status_history,
     get_subnet_utilization,
+    get_unconfirmed_devices,
+    import_devices_from_df,
     init_db,
     list_access_policies,
+    list_backups,
     log_event,
+    backup_database,
+    prune_events,
     prune_offline_devices,
+    record_device_status_history,
     record_service_clients,
+    restore_database,
     save_free_ips,
+    save_latency_samples,
     set_access_policy_enabled,
     set_access_policy_result,
+    set_setting,
     update_access_policy_ip,
     update_device_credentials,
     upsert_devices,
 )
 from exporter import generate_excel_report, generate_word_report
+import proximity
 from scanner import (
     audit_host_ports,
     parse_and_validate_subnets,
@@ -83,10 +106,29 @@ def _humanize_age(timestamp: str) -> str:
     return f"{seconds // 86400}d"
 
 
+def _device_label(row) -> str:
+    """Compact one-line label for an inventory picker."""
+    name = row.get("custom_name") or row.get("hostname") or row.get("mac_address")
+    return f"{row.get('current_ip') or 'no IP'} | {name} [{row.get('status', '')}]"
+
+
+def _device_pick_options(df: pd.DataFrame, require_ip: bool = False):
+    """
+    Returns (labels, label -> row dict) pickers built from a devices frame.
+    Used by the device inspector, bulk actions, and the tools tab pre-fill.
+    """
+    if df is None or df.empty:
+        return [], {}
+    view = df[df["current_ip"] != ""] if require_ip else df
+    labels = [_device_label(r) for _, r in view.iterrows()]
+    mapping = dict(zip(labels, view.to_dict("records")))
+    return labels, mapping
+
+
 # ----------------- SIDEBAR -----------------
 with st.sidebar:
     st.caption(f"👤 **{current_user.get('username', '')}** — {current_user.get('role', '')}")
-    if st.button("🚪 Log out", use_container_width=True):
+    if st.button("🚪 Log out", width="stretch"):
         auth.logout()
         st.rerun()
     st.markdown("---")
@@ -117,7 +159,7 @@ with st.sidebar:
     manual_scan = st.button(
         "🚀 Run Scan Now",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         disabled=not is_admin_user,
     )
     st.caption("🔒 Offline mode: no cloud lookups or external services.")
@@ -157,16 +199,52 @@ def execute_scan(target_cidrs):
                 scan_multiple_subnets(target_cidrs)
             )
 
+            # 0. Diff the results against the stored inventory BEFORE overwriting it
+            scan_diff = compute_scan_diff(active_records, set(subnet_hosts))
+            diff_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for mac, ip in scan_diff["new_devices"]:
+                log_event("warning", "inventory", "New device discovered", mac, ip)
+            for mac, ip in scan_diff["came_online"]:
+                log_event("info", "inventory", "Device came back online", mac, ip)
+            for mac, ip in scan_diff["went_offline"]:
+                log_event("warning", "inventory", "Device went offline during scan", mac, ip)
+            for mac, old_ip, new_ip in scan_diff["ip_changed"]:
+                log_event("info", "inventory", f"Device IP changed {old_ip} → {new_ip}", mac, new_ip)
+            for mac, old_name, new_name in scan_diff["hostname_changed"]:
+                log_event("info", "inventory", f"Hostname changed '{old_name}' → '{new_name}'", mac, "")
+            st.session_state["last_scan_diff"] = {
+                "ts": diff_ts,
+                "new_devices": scan_diff["new_devices"],
+                "came_online": scan_diff["came_online"],
+                "went_offline": scan_diff["went_offline"],
+                "ip_changed": scan_diff["ip_changed"],
+                "hostname_changed": scan_diff["hostname_changed"],
+            }
+
             # 1. Update devices inventory & active status
             upsert_devices(active_records, set(subnet_hosts))
 
             # 2. Persist clean subnet-mapped free IPs
             save_free_ips(free_records, target_cidrs)
 
+            # 3. Snapshot per-device status for history/uptime trends
+            record_device_status_history()
+
             st.toast(
                 f"✅ Scan finished! {len(active_records)} active devices discovered.",
                 icon="📡",
             )
+
+            # Optional alert when unknown devices appear (Settings toggle, default off)
+            if scan_diff["new_devices"] and get_setting("notify_new_devices", "off").lower() in ("on", "true", "1"):
+                try:
+                    winsound.Beep(880, 300)
+                except Exception:
+                    pass
+                st.toast(
+                    f"🚨 {len(scan_diff['new_devices'])} new device(s) joined the network!",
+                    icon="🚨",
+                )
         except Exception as e:
             st.error(f"Scan encountered an error: {e}")
 
@@ -231,7 +309,7 @@ def _live_services_fragment(port_filter):
     st.markdown("**Listening TCP services on this PC**")
     listener_rows = _listener_rows({"listeners": listeners})
     if listener_rows:
-        st.dataframe(pd.DataFrame(listener_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(listener_rows), width="stretch", hide_index=True)
     else:
         st.info("No matching listeners found.")
 
@@ -241,7 +319,7 @@ def _live_services_fragment(port_filter):
         st.info("No remote clients are connected right now.")
         return
 
-    st.dataframe(pd.DataFrame(client_rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(client_rows), width="stretch", hide_index=True)
 
     # Persist a throttled history snapshot for the "known clients" view.
     now = time.time()
@@ -299,11 +377,12 @@ def _live_services_fragment(port_filter):
 
 
 # ----------------- TABS ARCHITECTURE -----------------
-tab_dashboard, tab_devices, tab_services, tab_free, tab_tools, tab_access, tab_maintenance = st.tabs([
+tab_dashboard, tab_devices, tab_services, tab_free, tab_proximity, tab_tools, tab_access, tab_maintenance = st.tabs([
     "📊 Overview",
     "🖥️ Device Inventory & Remote Access",
     "🔌 Services & Clients",
     "🟢 Available (Free) IPs",
+    "🗺️ Proximity Map",
     "🛠️ Network Admin Tools",
     "⛔ Access Control",
     "📊 Reports & Maintenance",
@@ -319,6 +398,8 @@ with tab_dashboard:
     discoveries_df = get_recent_discoveries(7)
     service_activity_df = get_service_activity(8)
     dashboard_events_df = get_recent_events(10)
+    unconfirmed_df = get_unconfirmed_devices()
+    last_scan_diff = st.session_state.get("last_scan_diff")
 
     total_devices = int(summary["total_devices"])
     online_count = int(summary["online"])
@@ -357,6 +438,45 @@ with tab_dashboard:
             icon="⏳",
         )
 
+    # Changes detected by the most recent scan (read-only; stored in session state)
+    if last_scan_diff:
+        diff_counts = {
+            key: len(last_scan_diff.get(key, []))
+            for key in ("new_devices", "came_online", "went_offline", "ip_changed", "hostname_changed")
+        }
+        if any(diff_counts.values()):
+            badge_parts = []
+            if diff_counts["new_devices"]:
+                badge_parts.append(f"{diff_counts['new_devices']} new")
+            if diff_counts["came_online"]:
+                badge_parts.append(f"{diff_counts['came_online']} back online")
+            if diff_counts["went_offline"]:
+                badge_parts.append(f"{diff_counts['went_offline']} offline")
+            if diff_counts["ip_changed"]:
+                badge_parts.append(f"{diff_counts['ip_changed']} IP changed")
+            if diff_counts["hostname_changed"]:
+                badge_parts.append(f"{diff_counts['hostname_changed']} renamed")
+            with st.expander(
+                f"🔁 Changes at last scan ({last_scan_diff.get('ts', '')}): " + " · ".join(badge_parts),
+                expanded=False,
+            ):
+                diff_col1, diff_col2 = st.columns(2)
+                with diff_col1:
+                    for mac, ip in last_scan_diff.get("new_devices", []):
+                        st.markdown(f"🆕 `{ip}` — new device `{mac}`")
+                    for mac, ip in last_scan_diff.get("came_online", []):
+                        st.markdown(f"🟢 `{ip}` — back online `{mac}`")
+                    for mac, ip in last_scan_diff.get("went_offline", []):
+                        st.markdown(f"🔴 `{ip}` — went offline `{mac}`")
+                with diff_col2:
+                    for mac, old_ip, new_ip in last_scan_diff.get("ip_changed", []):
+                        st.markdown(f"🔀 `{mac}`: `{old_ip}` → `{new_ip}`")
+                    for mac, old_name, new_name in last_scan_diff.get("hostname_changed", []):
+                        st.markdown(f"🏷️ `{mac}`: '{old_name}' → '{new_name}'")
+                st.caption("Every change is also recorded in the audit event log.")
+        else:
+            st.caption(f"🔁 Last scan ({last_scan_diff.get('ts', '')}): no inventory changes detected.")
+
     # KPI cards
     online_pct = round((online_count / total_devices) * 100, 1) if total_devices else 0.0
     k1, k2, k3, k4 = st.columns(4)
@@ -390,6 +510,14 @@ with tab_dashboard:
         delta_color="off",
     )
     k8.metric("🆕 New in 24h", summary["new_24h"])
+
+    k9, k10, _, _ = st.columns(4)
+    k9.metric(
+        "🆔 Unrecognized Devices",
+        len(unconfirmed_df),
+        delta="confirm in Device Inventory" if len(unconfirmed_df) else "All confirmed",
+        delta_color="inverse" if len(unconfirmed_df) else "off",
+    )
 
     if conflicts_count > 0:
         with st.expander("🚨 **CRITICAL: IP Conflicts Detected on the Network**", expanded=True):
@@ -453,6 +581,15 @@ with tab_dashboard:
                 horizontal=True,
                 height=120,
             )
+            st.markdown("**New devices per day (last 30 days)**")
+            _fs = pd.to_datetime(df_cached["first_seen"], errors="coerce").dropna()
+            _cutoff = pd.Timestamp.now() - pd.Timedelta(days=30)
+            _recent = _fs[_fs >= _cutoff]
+            if _recent.empty:
+                st.caption("No devices were discovered in the last 30 days.")
+            else:
+                _per_day = _recent.dt.strftime("%Y-%m-%d").value_counts().sort_index()
+                st.bar_chart(_per_day.rename("New devices"), height=160)
 
     # Needs attention
     st.markdown("---")
@@ -503,6 +640,11 @@ with tab_dashboard:
         "Inventory older than 24 hours",
         1 if stale_scan else 0,
         "Sidebar → Run Scan Now",
+    )
+    _attention_row(
+        "Devices not yet confirmed as known",
+        len(unconfirmed_df),
+        "🖥️ Device Inventory → Confirm known devices",
     )
     _attention_row(
         "Dashboard not elevated (firewall changes disabled)",
@@ -657,6 +799,27 @@ with tab_devices:
         if not is_admin_user:
             mask_passwords = True
 
+        # Unrecognized devices: never confirmed by a human, no custom name
+        if is_admin_user:
+            unconfirmed_now = get_unconfirmed_devices()
+            if not unconfirmed_now.empty:
+                with st.expander("🆔 Confirm known devices", expanded=False):
+                    st.caption(
+                        "These devices were never confirmed by a person and have no custom name. "
+                        "Confirm the ones you recognize so unknown joiners stand out on the dashboard."
+                    )
+                    conf_labels, conf_map = _device_pick_options(unconfirmed_now)
+                    conf_pick = st.multiselect("Devices to confirm:", conf_labels, key="confirm_pick")
+                    if st.button("✅ Confirm selected", key="confirm_btn", disabled=not conf_pick):
+                        for label in conf_pick:
+                            confirm_device(conf_map[label]["mac_address"])
+                            log_event(
+                                "info", "inventory", "Device confirmed as known",
+                                conf_map[label]["mac_address"], conf_map[label]["current_ip"],
+                            )
+                        st.success(f"Confirmed {len(conf_pick)} device(s).")
+                        st.rerun()
+
         filtered_df = df_cached.copy()
 
         # Apply Status Filter
@@ -702,7 +865,7 @@ with tab_devices:
             display_df["display_password"] = display_df["remote_password"]
 
         st.caption(
-            "💡 **Tip:** Double click on **Custom Display Name**, **Remote User**, **Remote Password**, or **Notes** to edit. Click **Save Changes** below to persist."
+            "💡 **Tip:** Double click on **Custom Display Name**, **Remote User**, **Remote Password**, **Notes**, or **Tags** to edit. Click **Save Changes** below to persist."
         )
 
         edited_df = st.data_editor(
@@ -717,6 +880,7 @@ with tab_devices:
                 "remote_password": None if (mask_passwords or not is_admin_user) else st.column_config.TextColumn("Remote Password"),
                 "display_password": st.column_config.TextColumn("Password (Masked)", disabled=True) if mask_passwords else None,
                 "notes": st.column_config.TextColumn("Notes / Location"),
+                "tags": st.column_config.TextColumn("Tags (comma separated)"),
                 "mac_address": st.column_config.TextColumn("MAC Address", disabled=True),
                 "ip_addresses": st.column_config.TextColumn("Historical IP(s)", disabled=True),
                 "ip_count": None,
@@ -724,7 +888,7 @@ with tab_devices:
                 "last_seen": st.column_config.TextColumn("Last Active", disabled=True),
             },
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             key="devices_editor",
             disabled=not is_admin_user,
         )
@@ -741,10 +905,145 @@ with tab_devices:
                     remote_user=str(row.get("remote_user", "") or ""),
                     remote_password=pwd,
                     notes=str(row.get("notes", "") or ""),
+                    tags=str(row.get("tags", "") or ""),
                 )
                 updated_count += 1
             st.success(f"✅ Successfully saved details for {updated_count} devices!")
             st.rerun()
+
+        # ----------------- DEVICE INSPECTOR -----------------
+        st.markdown("---")
+        with st.expander("🔎 Device Inspector", expanded=False):
+            insp_labels, insp_map = _device_pick_options(filtered_df)
+            if not insp_labels:
+                st.info("No devices match the current filters.")
+            else:
+                insp_pick = st.selectbox("Pick a device to inspect:", insp_labels, key="inspector_pick")
+                detail = get_device_detail(insp_map[insp_pick]["mac_address"])
+                if detail is None:
+                    st.error("Device not found in the database.")
+                else:
+                    dev = detail["device"]
+                    latest_ip = ""
+                    if not detail["ip_history"].empty:
+                        latest_ip = str(detail["ip_history"].iloc[0]["ip_address"] or "")
+
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Status", dev["status"])
+                    m2.metric("Active IP", latest_ip or "—")
+                    m3.metric("Vendor", dev["vendor"] or "Generic Device")
+                    m4.metric("Last Active", _humanize_age(dev["last_seen"]))
+                    st.caption(
+                        f"MAC: `{dev['mac_address']}` · First seen {dev['first_seen']} · "
+                        f"Tags: {dev['tags'] or 'none'}"
+                    )
+
+                    status_hist = get_status_history(dev["mac_address"], limit=30)
+                    if not status_hist.empty:
+                        cells = "".join(
+                            "🟩" if s == "Online" else "🟥"
+                            for s in status_hist["status"].iloc[::-1]
+                        )
+                        online_scans = int((status_hist["status"] == "Online").sum())
+                        uptime_pct = round(online_scans / len(status_hist) * 100)
+                        st.caption(
+                            f"Last {len(status_hist)} scan(s) ({uptime_pct}% online): {cells}"
+                        )
+
+                    st.markdown("**IP history**")
+                    if detail["ip_history"].empty:
+                        st.caption("No IP records yet.")
+                    else:
+                        st.dataframe(
+                            detail["ip_history"].rename(
+                                columns={"ip_address": "IP Address", "last_seen": "Last Seen"}
+                            ),
+                            hide_index=True,
+                            width="stretch",
+                        )
+
+                    st.markdown("**Recent events for this device**")
+                    if detail["events"].empty:
+                        st.caption("No audit events recorded for this device.")
+                    else:
+                        st.dataframe(
+                            detail["events"].rename(
+                                columns={
+                                    "ts": "Time",
+                                    "level": "Level",
+                                    "category": "Category",
+                                    "message": "Message",
+                                    "ip_address": "IP",
+                                    "port": "Port",
+                                }
+                            ),
+                            hide_index=True,
+                            width="stretch",
+                        )
+
+                    st.markdown("**Quick actions**")
+                    ping_count = get_setting_int("ping_count", 4)
+                    wol_port = get_setting_int("wol_port", 9)
+                    act_col1, act_col2, act_col3 = st.columns(3)
+                    with act_col1:
+                        if st.button("📶 Ping device", key="insp_ping", disabled=not latest_ip, width="stretch"):
+                            with st.spinner(f"Pinging {latest_ip} ({ping_count} pings)…"):
+                                res = run_live_ping(latest_ip, count=ping_count)
+                            if res["alive"]:
+                                st.success(f"{latest_ip} is ONLINE & responding.")
+                            else:
+                                st.error(f"{latest_ip} did not reply.")
+                            st.code(res["output"], language=None)
+                    with act_col2:
+                        if st.button("⚡ Wake device", key="insp_wol", width="stretch"):
+                            if send_wake_on_lan(dev["mac_address"], port=wol_port):
+                                log_event("info", "wol", "WOL magic packet sent from device inspector", dev["mac_address"], latest_ip)
+                                st.success("Magic packet broadcast successfully!")
+                            else:
+                                st.error("Invalid MAC address format.")
+                    with act_col3:
+                        if st.button("🔍 Audit ports", key="insp_audit", disabled=not latest_ip, width="stretch"):
+                            with st.spinner(f"Probing administrative ports on {latest_ip}…"):
+                                port_results = asyncio.run(audit_host_ports(latest_ip))
+                            audit_rows = [
+                                {"Port": p_num, "Service": p_name, "State": "🟢 OPEN" if is_open else "🔴 Closed"}
+                                for p_num, (p_name, is_open) in port_results.items()
+                            ]
+                            st.dataframe(pd.DataFrame(audit_rows), hide_index=True, width="stretch")
+
+                    if is_admin_user:
+                        st.markdown("**Credentials**")
+                        cred_col1, cred_col2 = st.columns(2)
+                        with cred_col1:
+                            reveal_pwd = st.toggle("🔓 Reveal stored password", key=f"insp_reveal_{dev['mac_address']}")
+                            if reveal_pwd:
+                                if dev["remote_password"]:
+                                    st.code(dev["remote_password"], language=None)
+                                else:
+                                    st.caption("No password stored for this device.")
+                        with cred_col2:
+                            if st.button("🎲 Generate strong password", key="insp_gen_pwd"):
+                                st.session_state["generated_password"] = secrets.token_urlsafe(18)
+                            generated_pwd = st.session_state.get("generated_password", "")
+                            if generated_pwd:
+                                st.code(generated_pwd, language=None)
+                                if st.button("✅ Apply to this device", key="insp_apply_pwd"):
+                                    update_device_credentials(
+                                        mac=dev["mac_address"],
+                                        custom_name=dev["custom_name"] or "",
+                                        remote_user=dev["remote_user"] or "",
+                                        remote_password=generated_pwd,
+                                        notes=dev["notes"] or "",
+                                        tags=dev["tags"] or "",
+                                    )
+                                    log_event(
+                                        "info", "credentials",
+                                        "Generated password applied from device inspector",
+                                        dev["mac_address"], latest_ip,
+                                    )
+                                    st.session_state["generated_password"] = ""
+                                    st.success("New password saved for this device.")
+                                    st.rerun()
 
         # ----------------- QUICK REMOTE ACTION DRAWER -----------------
         st.markdown("---")
@@ -773,20 +1072,77 @@ with tab_devices:
                         data=rdp_content.encode("utf-8"),
                         file_name=f"connect_{target_ip.replace('.', '_')}.rdp",
                         mime="application/x-rdp",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with act_col2:
                     st.link_button(
                         f"🌐 Open HTTP Web Admin (:{target_ip})",
                         f"http://{target_ip}",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with act_col3:
                     st.link_button(
                         f"🔒 Open HTTPS Web Admin (:{target_ip})",
                         f"https://{target_ip}",
-                        use_container_width=True,
+                        width="stretch",
                     )
+
+        # ----------------- BULK ACTIONS -----------------
+        st.markdown("---")
+        with st.expander("🧰 Bulk actions", expanded=False):
+            bulk_labels, bulk_map = _device_pick_options(filtered_df)
+            if not bulk_labels:
+                st.info("No devices match the current filters.")
+            else:
+                picked = st.multiselect(
+                    "Devices (from the current filter):", bulk_labels, key="bulk_pick"
+                )
+                picked_macs = [bulk_map[label]["mac_address"] for label in picked]
+                wol_port = get_setting_int("wol_port", 9)
+                bulk_col1, bulk_col2, bulk_col3 = st.columns(3)
+                with bulk_col1:
+                    if st.button("⚡ Wake selected", key="bulk_wake", disabled=not picked_macs, width="stretch"):
+                        woke = sum(
+                            1 for mac in picked_macs if send_wake_on_lan(mac, port=wol_port)
+                        )
+                        log_event(
+                            "info", "wol",
+                            f"Bulk Wake-on-LAN sent to {woke}/{len(picked_macs)} devices",
+                        )
+                        st.success(f"Magic packets sent to {woke}/{len(picked_macs)} devices.")
+                with bulk_col2:
+                    if st.button("📶 Ping selected", key="bulk_ping", disabled=not picked_macs, width="stretch"):
+                        with st.spinner(f"Pinging {len(picked_macs)} device(s)…"):
+                            alive = 0
+                            pinged = 0
+                            for label in picked:
+                                ip = bulk_map[label]["current_ip"]
+                                if not ip:
+                                    continue
+                                pinged += 1
+                                res = run_live_ping(ip, count=2)
+                                if res["alive"]:
+                                    alive += 1
+                        log_event(
+                            "info", "inventory",
+                            f"Bulk ping: {alive}/{pinged} device(s) responded",
+                        )
+                        st.info(f"{alive}/{pinged} device(s) responded (devices without an IP were skipped).")
+                with bulk_col3:
+                    new_tag = st.text_input("Tag to append:", key="bulk_tag_input")
+                    if st.button(
+                        "🏷️ Append tag",
+                        key="bulk_tag_btn",
+                        disabled=not picked_macs or not new_tag.strip(),
+                        width="stretch",
+                    ):
+                        updated = append_device_tags(picked_macs, new_tag)
+                        log_event(
+                            "info", "inventory",
+                            f"Tag '{new_tag.strip()}' appended to {updated} device(s)",
+                        )
+                        st.success(f"Tag appended to {updated} device(s).")
+                        st.rerun()
     else:
         st.info("No records in cache yet. Click 'Run Scan Now' in the sidebar to discover devices.")
 
@@ -837,13 +1193,13 @@ with tab_services:
                     "last_seen": "Last Seen",
                 }
             )
-            st.dataframe(display_known, use_container_width=True, hide_index=True)
+            st.dataframe(display_known, width="stretch", hide_index=True)
             st.download_button(
                 "📥 Export client history (CSV)",
                 data=df_known.to_csv(index=False).encode("utf-8"),
                 file_name=f"service_clients_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
             )
 
 
@@ -865,7 +1221,7 @@ with tab_free:
                 data=csv_free_data,
                 file_name=f"free_ips_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
             )
 
         df_free_view = df_free.copy()
@@ -884,11 +1240,396 @@ with tab_free:
                 "subnet": "Subnet Pool",
                 "last_checked": "Last Scan Timestamp",
             }),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     else:
         st.info("No available IPs cached yet. Run a scan to discover and record available IP addresses.")
+
+    st.markdown("---")
+    with st.expander("🗺️ Subnet IP map", expanded=False):
+        st.caption(
+            "One cell per address in the subnet. Blue = tracked device, green = free/unassigned, "
+            "red = gateway address with no tracked device, grey = not in the inventory or free list."
+        )
+        _map_subnet_labels = sorted({str(n) for n in valid_nets})
+        if not df_free.empty:
+            _map_subnet_labels = sorted(set(_map_subnet_labels) | set(df_free["subnet"].unique()))
+        if not _map_subnet_labels:
+            st.info("Add subnets in the sidebar first.")
+        else:
+            _map_pick = st.selectbox("Subnet to visualize:", _map_subnet_labels, key="ipmap_subnet")
+            try:
+                _map_net = ipaddress.ip_network(_map_pick, strict=False)
+            except ValueError:
+                st.error("Invalid subnet.")
+                _map_net = None
+            if _map_net is not None and _map_net.num_addresses > 256:
+                st.warning("Only /24 or smaller subnets are visualized.")
+            elif _map_net is not None:
+                _free_set = set(df_free["ip_address"].astype(str)) if not df_free.empty else set()
+                _device_names = {}
+                if not df_cached.empty:
+                    _device_names = {
+                        str(ip): (custom or host or mac)
+                        for ip, custom, host, mac in zip(
+                            df_cached["current_ip"],
+                            df_cached["custom_name"].fillna(""),
+                            df_cached["hostname"].fillna(""),
+                            df_cached["mac_address"],
+                        )
+                        if ip
+                    }
+                _rows = []
+                _gateway = str(_map_net.network_address + 1)
+                for _ip_obj in _map_net.hosts():
+                    _ip = str(_ip_obj)
+                    _last = int(_ip.rsplit(".", 1)[1])
+                    if _ip in _device_names:
+                        _status, _device = "🟦 Device", _device_names[_ip]
+                    elif _ip in _free_set:
+                        _status, _device = "🟩 Free", ""
+                    elif _ip == _gateway:
+                        _status, _device = "🟥 Gateway", ""
+                    else:
+                        _status, _device = "⬜ Untracked", ""
+                    _rows.append(
+                        {
+                            "ip": _ip,
+                            "status": _status,
+                            "row": (_last - 1) // 16,
+                            "col": (_last - 1) % 16,
+                            "device": _device,
+                        }
+                    )
+                _map_df = pd.DataFrame(_rows)
+                _ipmap_chart = alt.Chart(_map_df).mark_rect(stroke="white", strokeWidth=1).encode(
+                    x=alt.X("col:O", axis=alt.Axis(labels=False, ticks=False, title=None)),
+                    y=alt.Y("row:O", sort="descending", axis=alt.Axis(labels=False, ticks=False, title=None)),
+                    color=alt.Color(
+                        "status:N",
+                        legend=alt.Legend(title=None, orient="top"),
+                        sort=["🟦 Device", "🟩 Free", "🟥 Gateway", "⬜ Untracked"],
+                        scale=alt.Scale(
+                            domain=["🟦 Device", "🟩 Free", "🟥 Gateway", "⬜ Untracked"],
+                            range=["#1f77b4", "#2ca02c", "#d62728", "#d9d9d9"],
+                        ),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("ip:N", title="IP"),
+                        alt.Tooltip("status:N", title="Status"),
+                        alt.Tooltip("device:N", title="Device"),
+                    ],
+                ).properties(height=430)
+                st.altair_chart(_ipmap_chart, width="stretch")
+
+
+# ----------------- TAB: PROXIMITY MAP -----------------
+with tab_proximity:
+    st.subheader("🗺️ Latency Proximity Map")
+    st.caption(
+        "Groups devices whose latency profile looks alike — similar RTT, jitter, and hop count. "
+        "Devices sharing a group are usually behind the same switch or access point. "
+        "Positions are estimated from this PC's point of view: this is a grouping view, not a floor plan."
+    )
+
+    _online_df = (
+        df_cached[(df_cached["status"] == "Online") & (df_cached["current_ip"] != "")]
+        if not df_cached.empty else df_cached
+    )
+    if _online_df.empty:
+        st.info("No online devices yet. Run a scan first.")
+    else:
+        def _subnet_of(ip: str) -> str:
+            try:
+                return str(ipaddress.ip_network(f"{ip}/24", strict=False))
+            except ValueError:
+                return str(ip)
+
+        _online_df = _online_df.copy()
+        _online_df["subnet_label"] = _online_df["current_ip"].apply(_subnet_of)
+
+        _scope_choices = ["All subnets"] + sorted(_online_df["subnet_label"].unique())
+        _prox_scope = st.selectbox("Scope:", _scope_choices, key="prox_scope")
+        _scope_df = (
+            _online_df
+            if _prox_scope == "All subnets"
+            else _online_df[_online_df["subnet_label"] == _prox_scope]
+        )
+
+        pcol1, pcol2, pcol3, pcol4 = st.columns(4)
+        with pcol1:
+            prox_count = st.number_input(
+                "Pings per device:", 1, 10,
+                value=get_setting_int("ping_count", 4), key="prox_count",
+            )
+        with pcol2:
+            prox_eps = st.slider(
+                "Cluster distance (eps):", 0.2, 3.0, 1.0, 0.1, key="prox_eps",
+                help="Lower values create stricter, smaller groups.",
+            )
+        with pcol3:
+            prox_minpts = st.slider("Min group size:", 2, 5, 2, key="prox_minpts")
+        with pcol4:
+            prox_k = st.slider("Neighbours per device:", 1, 8, 4, key="prox_k")
+
+        if st.button(
+            "🛰️ Run latency sweep",
+            type="primary",
+            disabled=not is_admin_user,
+            width="stretch",
+        ):
+            _sweep_ips = _scope_df["current_ip"].astype(str).tolist()
+            with st.spinner(f"Measuring latency to {len(_sweep_ips)} device(s) ({int(prox_count)} pings each)…"):
+                _metrics_by_ip = proximity.run_latency_sweep(_sweep_ips, count=int(prox_count))
+            _lat_rows = []
+            for _, _r in _scope_df.iterrows():
+                _m = _metrics_by_ip.get(str(_r["current_ip"]))
+                if _m:
+                    _lat_rows.append(
+                        {
+                            **_m,
+                            "mac_address": _r["mac_address"],
+                            "ip_address": _r["current_ip"],
+                        }
+                    )
+            if _lat_rows:
+                _saved = save_latency_samples(_lat_rows)
+                log_event("info", "inventory", f"Latency sweep measured {_saved} device(s)")
+                st.toast(f"Latency sweep finished: {_saved} device(s) measured.", icon="🛰️")
+            else:
+                st.warning("No device answered the latency pings.")
+            st.rerun()
+
+        lat_df = get_latest_latency_snapshot()
+        if lat_df.empty:
+            st.info("No latency data yet. Run a latency sweep to build the map.")
+        else:
+            lat_df = lat_df.merge(
+                _online_df[
+                    ["mac_address", "custom_name", "hostname", "vendor", "tags", "subnet_label"]
+                ],
+                on="mac_address",
+                how="inner",
+            )
+            if _prox_scope != "All subnets":
+                lat_df = lat_df[lat_df["subnet_label"] == _prox_scope]
+
+            if lat_df.empty:
+                st.info("No latency data for the selected scope yet.")
+            else:
+                lat_df = lat_df.reset_index(drop=True)
+                _prox_metrics = [
+                    {
+                        "rtt_median": float(row.rtt_median or 0.0),
+                        "jitter": float(row.jitter or 0.0),
+                        "hops": None if pd.isna(row.hops) else int(row.hops),
+                    }
+                    for row in lat_df.itertuples(index=False)
+                ]
+                _report = proximity.build_proximity_report(
+                    _prox_metrics,
+                    lat_df["subnet_label"].tolist(),
+                    k=int(prox_k),
+                    eps=float(prox_eps),
+                    min_pts=int(prox_minpts),
+                )
+                lat_df["group_label"] = [
+                    "Unlinked" if lbl < 0 else f"Group {lbl + 1}" for lbl in _report["labels"]
+                ]
+                lat_df["device_label"] = (
+                    (lat_df["custom_name"].fillna("").where(lat_df["custom_name"].fillna("") != "",
+                                                            lat_df["hostname"].fillna("")))
+                    + " (" + lat_df["ip_address"] + ")"
+                )
+
+                # Node-link graph: devices -> switch/AP hubs -> subnet router.
+                _graph = proximity.build_topology_graph(
+                    device_names=lat_df["device_label"].tolist(),
+                    subnets=lat_df["subnet_label"].tolist(),
+                    cluster_labels=_report["labels"],
+                    knn=_report["neighbors"],
+                    device_tags=[
+                        [t.strip().lower() for t in str(tags).split(",") if t.strip()]
+                        for tags in lat_df["tags"].fillna("").tolist()
+                    ],
+                )
+                _id_to_idx = {node["id"]: i for i, node in enumerate(_graph["nodes"])}
+                _edge_pairs = [
+                    [_id_to_idx[e["source"]], _id_to_idx[e["target"]]]
+                    for e in _graph["edges"]
+                    if e["source"] in _id_to_idx and e["target"] in _id_to_idx
+                ]
+                _positions = proximity.spring_layout(
+                    np.array(_edge_pairs, dtype=int), n_nodes=len(_graph["nodes"]), seed=7
+                )
+
+                _nodes_df = pd.DataFrame(_graph["nodes"])
+                _nodes_df["x"] = _positions[:, 0]
+                _nodes_df["y"] = _positions[:, 1]
+                _nodes_df["group_label"] = _nodes_df.apply(
+                    lambda r: "Network" if r["kind"] == "root"
+                    else ("Unlinked" if int(r["group"]) < 0 else f"Group {int(r['group']) + 1}"),
+                    axis=1,
+                )
+
+                _edges_df = pd.DataFrame(
+                    [
+                        {
+                            "eid": idx,
+                            "kind": edge["kind"],
+                            "ord": ord_,
+                            # one scalar coordinate per row endpoint (ord 0 = source
+                            # point, ord 1 = target point) so mark_line draws the edge
+                            "x": float(_positions[_id_to_idx[edge["source" if ord_ == 0 else "target"]]][0]),
+                            "y": float(_positions[_id_to_idx[edge["source" if ord_ == 0 else "target"]]][1]),
+                        }
+                        for idx, edge in enumerate(_graph["edges"])
+                        for ord_ in (0, 1)
+                    ]
+                )
+
+                # Solid lines: devices attached to their AP/switch hub or the router.
+                _solid = _edges_df[_edges_df["kind"].isin(["member", "backbone"])]
+                _solid_chart = (
+                    alt.Chart(_solid)
+                    .mark_line(color="#4a7ebb", opacity=0.55)
+                    .encode(
+                        # NOTE: every layer must hide its axes (axis=None) with the
+                        # same fixed domain, or vega-lite 6 crashes on compile
+                        # (parseAxesAndHeaders TypeError) and the chart renders blank.
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        detail="eid:N",
+                        order="ord:O",
+                    )
+                )
+                # Dashed lines: k-NN "closest" pairs and unlinked-device fallbacks.
+                _dashed = _edges_df[_edges_df["kind"].isin(["closest", "orphan"])]
+                _dashed_chart = (
+                    alt.Chart(_dashed)
+                    .mark_line(strokeDash=[3, 3], color="#999999", opacity=0.6)
+                    .encode(
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        detail="eid:N",
+                        order="ord:O",
+                    )
+                )
+
+                _device_nodes = _nodes_df[_nodes_df["kind"].isin(["device", "ap"])].copy()
+                _device_nodes["rtt_median"] = lat_df["rtt_median"].values
+                _device_nodes["hops"] = lat_df["hops"].values
+                _device_chart = (
+                    alt.Chart(_device_nodes)
+                    .mark_circle(size=150, opacity=0.9)
+                    .encode(
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        color=alt.Color("group_label:N", title="Group"),
+                        tooltip=[
+                            alt.Tooltip("label:N", title="Device"),
+                            alt.Tooltip("group_label:N", title="Group"),
+                            alt.Tooltip("subnet:N", title="Subnet"),
+                            alt.Tooltip("rtt_median:Q", title="Median RTT (ms)"),
+                            alt.Tooltip("hops:Q", title="Hops"),
+                        ],
+                    )
+                )
+
+                _hub_nodes = _nodes_df[_nodes_df["kind"].isin(["hub", "root"])]
+                _hub_chart = (
+                    alt.Chart(_hub_nodes)
+                    .mark_circle(size=420, opacity=0.95)
+                    .encode(
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        color=alt.Color(
+                            "kind:N",
+                            title="Node type",
+                            scale=alt.Scale(domain=["hub", "root"], range=["#f58231", "#444444"]),
+                        ),
+                        tooltip=[
+                            alt.Tooltip("label:N", title="Node"),
+                            alt.Tooltip("kind:N", title="Type"),
+                            alt.Tooltip("subnet:N", title="Subnet"),
+                        ],
+                    )
+                )
+                _hub_labels = (
+                    alt.Chart(_hub_nodes)
+                    .mark_text(dy=-18, fontSize=11, fontWeight=600)
+                    .encode(
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        text="label:N",
+                    )
+                )
+
+                st.altair_chart(
+                    alt.layer(_solid_chart, _dashed_chart, _device_chart, _hub_chart, _hub_labels)
+                    .resolve_scale(color="independent")
+                    .properties(height=540)
+                    .interactive(),
+                    width="stretch",
+                )
+                st.caption(
+                    "Legend: 🔵 device · 🟠 switch/AP hub (a real device when you tag it "
+                    "`ap`/`router`/`switch`) · ⚫ subnet router · solid line = attached to its hub · "
+                    "short dashed = closest-latency neighbour · long dashed grey = unlinked device "
+                    "fallback to the router. Pan and zoom with the mouse; hover a node for details."
+                )
+
+                _group_summary = (
+                    lat_df.groupby("group_label")
+                    .agg(
+                        devices=("device_label", "count"),
+                        median_rtt_ms=("rtt_median", "median"),
+                        median_hops=("hops", "median"),
+                    )
+                    .reset_index()
+                    .sort_values("group_label")
+                )
+                st.markdown("**Groups**")
+                st.dataframe(_group_summary, hide_index=True, width="stretch")
+
+                with st.expander("👥 Group members"):
+                    for _group_name, _members in lat_df.groupby("group_label"):
+                        st.markdown(f"**{_group_name}**")
+                        st.dataframe(
+                            _members[
+                                ["device_label", "rtt_median", "jitter", "hops", "vendor"]
+                            ].rename(
+                                columns={
+                                    "device_label": "Device",
+                                    "rtt_median": "Median RTT (ms)",
+                                    "jitter": "Jitter (ms)",
+                                    "hops": "Hops",
+                                    "vendor": "Vendor",
+                                }
+                            ),
+                            hide_index=True,
+                            width="stretch",
+                        )
+
+                st.markdown("**Closest devices (k-NN by latency profile)**")
+                _nn_pick = st.selectbox(
+                    "Device:", lat_df["device_label"].tolist(), key="prox_nn_pick"
+                )
+                _nn_idx = lat_df.index[lat_df["device_label"] == _nn_pick][0]
+                _nn_rows = []
+                for _j in _report["neighbors"][int(_nn_idx)]:
+                    _neighbor = lat_df.iloc[_j]
+                    _nn_rows.append(
+                        {
+                            "Neighbour": _neighbor["device_label"],
+                            "Group": _neighbor["group_label"],
+                            "Distance": round(float(_report["distances"][int(_nn_idx)][_j]), 3),
+                            "Median RTT (ms)": _neighbor["rtt_median"],
+                            "Hops": _neighbor["hops"],
+                        }
+                    )
+                st.dataframe(pd.DataFrame(_nn_rows), hide_index=True, width="stretch")
 
 
 # ----------------- TAB 3: NETWORK ADMIN TOOLS -----------------
@@ -901,14 +1642,21 @@ with tab_tools:
         "📶 Live ICMP Ping Test",
     ])
 
+    tool_manual_option = "✍️ Manual entry"
+    tool_labels, tool_map = _device_pick_options(df_cached, require_ip=True)
+
     # 1. Port Auditor
     with tool_t1:
         st.markdown("Audit common administrative ports on any device (SSH, HTTP, HTTPS, SMB, RDP, DNS, Printer).")
-        p_col1, p_col2 = st.columns([3, 1])
-        with p_col1:
-            target_audit_ip = st.text_input("Host IP to Audit:", value="1.55.2.7")
-        with p_col2:
-            audit_btn = st.button("Audit Ports Now", type="primary", use_container_width=True)
+        audit_pick = st.selectbox(
+            "Pick device from inventory:", [tool_manual_option] + tool_labels, key="audit_pick"
+        )
+        if audit_pick == tool_manual_option:
+            target_audit_ip = st.text_input("Host IP to Audit:", value="", key="audit_manual_ip")
+        else:
+            target_audit_ip = str(tool_map[audit_pick]["current_ip"])
+            st.caption(f"Target: **{target_audit_ip}**")
+        audit_btn = st.button("Audit Ports Now", type="primary", width="stretch")
 
         if audit_btn and target_audit_ip:
             with st.spinner(f"Probing administrative ports on {target_audit_ip}..."):
@@ -921,19 +1669,26 @@ with tab_tools:
                         "Service": p_name,
                         "State": "🟢 OPEN" if is_open else "🔴 Closed",
                     })
-                st.dataframe(pd.DataFrame(res_data), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(res_data), width="stretch", hide_index=True)
 
     # 2. Wake-on-LAN
     with tool_t2:
         st.markdown("Send a Wake-on-LAN (Magic Packet) to power on sleeping computers across your network.")
-        wol_col1, wol_col2 = st.columns([3, 1])
-        with wol_col1:
-            wol_target_mac = st.text_input("Target Computer MAC Address:", placeholder="e.g. 18-03-73-45-ac-65")
-        with wol_col2:
-            wol_btn = st.button("⚡ Send Wake-on-LAN Packet", type="primary", use_container_width=True)
+        wol_labels, wol_map = _device_pick_options(df_cached)
+        wol_pick = st.selectbox(
+            "Pick device from inventory:", [tool_manual_option] + wol_labels, key="wol_pick"
+        )
+        if wol_pick == tool_manual_option:
+            wol_target_mac = st.text_input(
+                "Target Computer MAC Address:", placeholder="e.g. 18-03-73-45-ac-65", key="wol_manual_mac"
+            )
+        else:
+            wol_target_mac = str(wol_map[wol_pick]["mac_address"])
+            st.caption(f"Target MAC: **{wol_target_mac}**")
+        wol_btn = st.button("⚡ Send Wake-on-LAN Packet", type="primary", width="stretch")
 
         if wol_btn and wol_target_mac:
-            success = send_wake_on_lan(wol_target_mac.strip())
+            success = send_wake_on_lan(wol_target_mac.strip(), port=get_setting_int("wol_port", 9))
             if success:
                 st.success(f"🚀 Magic Packet broadcast successfully sent to MAC `{wol_target_mac}`!")
             else:
@@ -942,15 +1697,20 @@ with tab_tools:
     # 3. Live Ping
     with tool_t3:
         st.markdown("Test live connectivity and latency directly from this server to any IP address.")
-        ping_col1, ping_col2 = st.columns([3, 1])
-        with ping_col1:
-            ping_ip = st.text_input("Target IP for Ping:", value="1.55.2.1")
-        with ping_col2:
-            ping_btn = st.button("Ping Host", type="primary", use_container_width=True)
+        ping_pick = st.selectbox(
+            "Pick device from inventory:", [tool_manual_option] + tool_labels, key="ping_pick"
+        )
+        if ping_pick == tool_manual_option:
+            ping_ip = st.text_input("Target IP for Ping:", value="", key="ping_manual_ip")
+        else:
+            ping_ip = str(tool_map[ping_pick]["current_ip"])
+            st.caption(f"Target: **{ping_ip}**")
+        ping_btn = st.button("Ping Host", type="primary", width="stretch")
 
         if ping_btn and ping_ip:
-            with st.spinner(f"Pinging {ping_ip}..."):
-                res = run_live_ping(ping_ip.strip(), count=4)
+            ping_count = get_setting_int("ping_count", 4)
+            with st.spinner(f"Pinging {ping_ip} ({ping_count} pings)…"):
+                res = run_live_ping(ping_ip.strip(), count=ping_count)
                 if res["alive"]:
                     st.success(f"Host {ping_ip} is ONLINE & Responding!")
                 else:
@@ -976,7 +1736,50 @@ with tab_access:
     if not is_admin_user:
         st.info("Viewer role: access-control changes require an administrator account.", icon="👤")
 
+    # Optional one-time reconcile for this session (Settings toggle, default off).
+    if (
+        windows_admin
+        and is_admin_user
+        and not st.session_state.get("auto_reconcile_done", False)
+        and get_setting("auto_reconcile", "off").lower() in ("on", "true", "1")
+    ):
+        st.session_state["auto_reconcile_done"] = True
+        _startup_policies = get_enabled_access_policies()
+        if _startup_policies:
+            _startup_ok = 0
+            _startup_failed = 0
+            for _policy in _startup_policies:
+                _ok, _message = access_control.apply_policy(_policy)
+                set_access_policy_result(
+                    int(_policy["id"]),
+                    access_control.rule_name(int(_policy["id"])),
+                    "" if _ok else _message,
+                )
+                _startup_ok += 1 if _ok else 0
+                _startup_failed += 0 if _ok else 1
+            log_event(
+                "info" if _startup_failed == 0 else "warning",
+                "access",
+                f"Auto-reconcile on session start: {_startup_ok} applied, {_startup_failed} failed.",
+            )
+            if _startup_failed:
+                st.warning(
+                    f"Auto-reconcile applied {_startup_ok} policy(ies); {_startup_failed} failed."
+                )
+            else:
+                st.success(f"Auto-reconcile applied {_startup_ok} policy(ies).")
+
     policies_df = list_access_policies()
+
+    # Drift detection: desired policy state vs. actual firewall rules (one cached
+    # PowerShell call; refresh with the button below).
+    drift_states = {}
+    if windows_admin and not policies_df.empty:
+        if "managed_rules" not in st.session_state:
+            st.session_state["managed_rules"] = access_control.list_managed_rules()
+        drift_states = access_control.classify_policy_drift(
+            policies_df.to_dict("records"), st.session_state.get("managed_rules", [])
+        )
 
     with st.expander("➕ Create a policy manually"):
         with st.form("manual_policy_form"):
@@ -1019,6 +1822,77 @@ with tab_access:
                     )
                 st.rerun()
 
+    if is_admin_user:
+        with st.expander("🧩 Quick policy templates", expanded=False):
+            st.caption(
+                "Create blocking policies for every unconfirmed device in one step. "
+                "Policies are stored and applied when the dashboard runs elevated."
+            )
+            template_ports = {
+                "RDP (3389)": 3389,
+                "SMB (445)": 445,
+                "HTTP (80)": 80,
+                "HTTPS (443)": 443,
+                "All local ports": 0,
+            }
+            tpl_choice = st.selectbox("Block local port:", list(template_ports.keys()), key="tpl_port_choice")
+            tpl_port_value = template_ports[tpl_choice] or None
+            tpl_targets = get_unconfirmed_devices()
+            if not tpl_targets.empty:
+                tpl_targets = tpl_targets[tpl_targets["current_ip"] != ""]
+            st.write(f"Unconfirmed devices with an IP: **{len(tpl_targets)}**")
+            if st.button(
+                "🚧 Create policies for unconfirmed devices",
+                key="tpl_create_btn",
+                disabled=tpl_targets.empty,
+                type="primary",
+            ):
+                created = 0
+                skipped = 0
+                for _, row in tpl_targets.iterrows():
+                    tpl_ip = str(row["current_ip"]).strip()
+                    tpl_ok, tpl_msg = access_control.validate_policy(tpl_ip, tpl_port_value)
+                    if not tpl_ok:
+                        skipped += 1
+                        continue
+                    tpl_pid = create_access_policy(
+                        str(row["mac_address"]),
+                        tpl_ip,
+                        tpl_port_value,
+                        note=f"Template: block unconfirmed device ({tpl_choice})",
+                    )
+                    created += 1
+                    if windows_admin:
+                        tpl_policy = get_access_policy(tpl_pid)
+                        if tpl_policy:
+                            tpl_applied, tpl_apply_msg = access_control.apply_policy(tpl_policy)
+                            set_access_policy_result(
+                                tpl_pid,
+                                access_control.rule_name(tpl_pid),
+                                "" if tpl_applied else tpl_apply_msg,
+                            )
+                            log_event(
+                                "info" if tpl_applied else "error",
+                                "access",
+                                f"Template policy #{tpl_pid} for {tpl_ip}: "
+                                f"{'applied' if tpl_applied else tpl_apply_msg}",
+                                str(row["mac_address"]),
+                                tpl_ip,
+                                tpl_port_value,
+                            )
+                    else:
+                        log_event(
+                            "info", "access",
+                            f"Template policy #{tpl_pid} saved for {tpl_ip} (pending elevation)",
+                            str(row["mac_address"]), tpl_ip, tpl_port_value,
+                        )
+                st.session_state.pop("managed_rules", None)
+                if skipped:
+                    st.warning(f"{created} policy(ies) created, {skipped} skipped (invalid IP).")
+                else:
+                    st.success(f"{created} policy(ies) created.")
+                st.rerun()
+
     st.markdown("#### Stored policies")
     if policies_df.empty:
         st.info("No policies yet. Use the Services tab to block a connected client.")
@@ -1038,7 +1912,18 @@ with tab_access:
                 "last_error": "Last Error",
             }
         )
-        st.dataframe(display_policies, use_container_width=True, hide_index=True)
+        if drift_states:
+            display_policies.insert(
+                1,
+                "State",
+                policies_df["id"].map(
+                    lambda pid: access_control.DRIFT_LABELS.get(drift_states.get(int(pid), ""), "")
+                ),
+            )
+            if st.button("🔎 Refresh actual rule state", key="refresh_rules_btn"):
+                st.session_state["managed_rules"] = access_control.list_managed_rules()
+                st.rerun()
+        st.dataframe(display_policies, width="stretch", hide_index=True)
 
         policy_labels = {
             f"#{int(row.id)} — {access_control.describe_policy(row._asdict() if hasattr(row, '_asdict') else row.to_dict())}": int(row.id)
@@ -1055,7 +1940,7 @@ with tab_access:
                     "✅ Apply / re-apply",
                     key="access_apply",
                     disabled=not (is_admin_user and windows_admin),
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     ok, message = access_control.apply_policy(selected_policy)
                     set_access_policy_result(
@@ -1079,7 +1964,7 @@ with tab_access:
                     "🟢 Disable & remove",
                     key="access_disable",
                     disabled=not (is_admin_user and windows_admin),
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     ok, message = access_control.remove_policy(selected_policy_id)
                     set_access_policy_enabled(selected_policy_id, False)
@@ -1100,7 +1985,7 @@ with tab_access:
                     "🗑️ Delete policy",
                     key="access_delete",
                     disabled=not (is_admin_user and windows_admin),
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     ok, message = access_control.remove_policy(selected_policy_id)
                     if not ok:
@@ -1119,12 +2004,12 @@ with tab_access:
 
     st.markdown("---")
     st.markdown("#### Maintenance")
-    mc1, mc2 = st.columns(2)
+    mc1, mc2, mc3 = st.columns(3)
     with mc1:
         if st.button(
             "🔄 Reconcile all enabled policies",
             disabled=not (is_admin_user and windows_admin),
-            use_container_width=True,
+            width="stretch",
         ):
             applied = 0
             failed = 0
@@ -1155,7 +2040,7 @@ with tab_access:
         if st.button(
             "🧹 Remove all NetInv rules",
             disabled=not (is_admin_user and windows_admin and confirm_remove),
-            use_container_width=True,
+            width="stretch",
         ):
             ok, message = access_control.remove_all_managed_rules()
             if ok:
@@ -1165,6 +2050,51 @@ with tab_access:
                 st.success("All NetInv firewall rules removed.")
             else:
                 st.error(message)
+            st.rerun()
+
+    with mc3:
+        _missing_ids = [pid for pid, s in drift_states.items() if s == "missing"]
+        _orphaned_ids = [pid for pid, s in drift_states.items() if s == "orphaned"]
+        st.write("**Fix drift**")
+        if drift_states:
+            if _missing_ids or _orphaned_ids:
+                st.caption(
+                    f"{len(_missing_ids)} missing rule(s), {len(_orphaned_ids)} orphaned rule(s)."
+                )
+            else:
+                st.caption("No drift: all rules match their policies.")
+        if st.button(
+            "🧯 Apply missing / remove orphaned",
+            key="fix_drift_btn",
+            disabled=not (is_admin_user and windows_admin) or not (_missing_ids or _orphaned_ids),
+            width="stretch",
+        ):
+            _fixed = 0
+            _failed = 0
+            for _pid in _missing_ids:
+                _policy = get_access_policy(_pid)
+                if _policy:
+                    _ok, _message = access_control.apply_policy(_policy)
+                    set_access_policy_result(
+                        _pid, access_control.rule_name(_pid), "" if _ok else _message
+                    )
+                    _fixed += 1 if _ok else 0
+                    _failed += 0 if _ok else 1
+            for _pid in _orphaned_ids:
+                _ok, _message = access_control.remove_policy(_pid)
+                set_access_policy_result(_pid, "", "" if _ok else _message)
+                _fixed += 1 if _ok else 0
+                _failed += 0 if _ok else 1
+            st.session_state["managed_rules"] = access_control.list_managed_rules()
+            log_event(
+                "info" if _failed == 0 else "warning",
+                "access",
+                f"Drift fix: {_fixed} rule(s) corrected, {_failed} failed.",
+            )
+            if _failed:
+                st.warning(f"Corrected {_fixed} rule(s); {_failed} failed. Check the table.")
+            else:
+                st.success(f"Corrected {_fixed} rule(s).")
             st.rerun()
 
     with st.expander("🛡️ Managed Windows Firewall rules"):
@@ -1192,7 +2122,7 @@ with tab_access:
                     "port": "Port",
                 }
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -1226,7 +2156,7 @@ with tab_maintenance:
             data=word_buf,
             file_name=f"network_inventory_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            use_container_width=True,
+            width="stretch",
         )
 
     with exp_col2:
@@ -1242,7 +2172,7 @@ with tab_maintenance:
             data=excel_buf,
             file_name=f"network_inventory_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
         )
 
     with exp_col3:
@@ -1256,7 +2186,7 @@ with tab_maintenance:
             data=dev_csv,
             file_name=f"devices_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
         )
 
     st.markdown("---")
@@ -1265,13 +2195,22 @@ with tab_maintenance:
 
     with clean_col1:
         st.write("**Prune Stale Offline Devices**")
-        prune_days = st.selectbox("Prune devices offline for more than:", [30, 60, 90, 180], index=0)
+        _prune_choices = [30, 60, 90, 180]
+        _stored_prune_days = get_setting_int("prune_days", 30)
+        prune_days = st.selectbox(
+            "Prune devices offline for more than:",
+            _prune_choices,
+            index=_prune_choices.index(_stored_prune_days)
+            if _stored_prune_days in _prune_choices else 0,
+        )
         if st.button(
             "🗑️ Prune Stale Devices",
             type="secondary",
             disabled=not is_admin_user,
         ):
             deleted_count = prune_offline_devices(days=prune_days)
+            set_setting("prune_days", int(prune_days))
+            log_event("info", "inventory", f"Pruned {deleted_count} device(s) offline for more than {prune_days} days")
             st.success(f"Pruned {deleted_count} stale devices from database.")
             st.rerun()
 
@@ -1294,13 +2233,188 @@ with tab_maintenance:
                 st.rerun()
 
     st.markdown("---")
+    with st.expander("⚙️ Dashboard Settings", expanded=False):
+        st.caption(
+            "Persisted in the local database. Used by the tools tab, device inspector, "
+            "and maintenance actions."
+        )
+        set_ping_count = st.number_input(
+            "Default pings per host (tools & inspector):",
+            min_value=1, max_value=10,
+            value=get_setting_int("ping_count", 4),
+            key="setting_ping_count",
+        )
+        set_wol_port = st.number_input(
+            "Wake-on-LAN UDP port:",
+            min_value=1, max_value=65535,
+            value=get_setting_int("wol_port", 9),
+            key="setting_wol_port",
+        )
+        set_notify = st.toggle(
+            "🔔 Beep + toast when unknown devices join the network (on each scan):",
+            value=get_setting("notify_new_devices", "off").lower() in ("on", "true", "1"),
+            key="setting_notify_new_devices",
+        )
+        set_auto_reconcile = st.toggle(
+            "🛡️ Auto-reconcile firewall policies when an elevated session starts:",
+            value=get_setting("auto_reconcile", "off").lower() in ("on", "true", "1"),
+            key="setting_auto_reconcile",
+        )
+        if st.button("💾 Save settings", key="save_settings_btn", disabled=not is_admin_user):
+            set_setting("ping_count", int(set_ping_count))
+            set_setting("wol_port", int(set_wol_port))
+            set_setting("notify_new_devices", "on" if set_notify else "off")
+            set_setting("auto_reconcile", "on" if set_auto_reconcile else "off")
+            st.session_state.pop("auto_reconcile_done", None)
+            log_event(
+                "info", "inventory",
+                f"Settings updated: ping_count={int(set_ping_count)}, wol_port={int(set_wol_port)}, "
+                f"notify_new_devices={'on' if set_notify else 'off'}, "
+                f"auto_reconcile={'on' if set_auto_reconcile else 'off'}",
+            )
+            st.success("Settings saved.")
+        else:
+            st.caption("Saving requires an administrator account." if not is_admin_user else "")
+
+    st.markdown("---")
+    backup_col, import_col = st.columns(2)
+
+    with backup_col:
+        st.markdown("#### 💾 Database Backup & Restore")
+        if st.button(
+            "📦 Create backup now",
+            key="backup_now_btn",
+            disabled=not is_admin_user,
+            width="stretch",
+        ):
+            backup_path = backup_database()
+            if backup_path:
+                log_event("info", "inventory", f"Database backed up to {backup_path.name}")
+                st.success(f"Backup created: `{backup_path.name}`")
+            else:
+                st.error("Backup failed (check write permissions).")
+        backups_df = pd.DataFrame(list_backups())
+        if backups_df.empty:
+            st.caption("No backups yet.")
+        else:
+            st.dataframe(backups_df, hide_index=True, width="stretch")
+            restore_choice = st.selectbox(
+                "Backup to restore:", backups_df["file"].tolist(), key="restore_choice"
+            )
+            restore_confirm = st.checkbox(
+                "I understand restoring replaces the live inventory database.",
+                key="restore_confirm",
+            )
+            if st.button(
+                "♻️ Restore selected backup",
+                key="restore_btn",
+                type="primary",
+                disabled=not (is_admin_user and restore_confirm),
+                width="stretch",
+            ):
+                ok, message = restore_database(BASE_DIR / "backups" / restore_choice)
+                if ok:
+                    log_event("warning", "inventory", f"Database restored from {restore_choice}")
+                    st.success(message + " Restart the dashboard to reload data.")
+                else:
+                    st.error(message)
+
+    with import_col:
+        st.markdown("#### 📥 Import devices (CSV)")
+        st.caption(
+            "Accepts the same format as the CSV export (mac_address column required). "
+            "Rows with a known MAC are replaced by the imported values."
+        )
+        import_file = st.file_uploader("CSV file:", type=["csv"], key="device_import_file")
+        if import_file is not None:
+            try:
+                import_df = pd.read_csv(import_file)
+            except Exception as exc:
+                st.error(f"Could not read the CSV: {exc}")
+                import_df = None
+            if import_df is not None:
+                if "mac_address" not in import_df.columns:
+                    st.error("The CSV needs a `mac_address` column.")
+                elif import_df.empty:
+                    st.warning("The CSV contains no rows.")
+                else:
+                    st.write(f"Preview ({len(import_df)} rows):")
+                    st.dataframe(import_df.head(10), hide_index=True, width="stretch")
+                    if st.button(
+                        f"📥 Import {len(import_df)} device(s)",
+                        key="import_devices_btn",
+                        disabled=not is_admin_user,
+                        type="primary",
+                    ):
+                        imported, skipped = import_devices_from_df(import_df)
+                        log_event(
+                            "info" if skipped == 0 else "warning",
+                            "inventory",
+                            f"CSV import: {imported} imported, {skipped} skipped",
+                        )
+                        st.success(f"Imported {imported} device(s); {skipped} skipped.")
+                        st.rerun()
+
+    st.markdown("---")
+    with st.expander("🧾 Audit event log", expanded=False):
+        _events_all = get_recent_events(500)
+        if _events_all.empty:
+            st.caption("No events recorded yet.")
+        else:
+            ev_col1, ev_col2, ev_col3 = st.columns(3)
+            with ev_col1:
+                _ev_category = st.selectbox(
+                    "Category:", ["All"] + sorted(_events_all["category"].unique().tolist()),
+                    key="ev_category",
+                )
+            with ev_col2:
+                _ev_level = st.selectbox(
+                    "Level:", ["All"] + sorted(_events_all["level"].unique().tolist()),
+                    key="ev_level",
+                )
+            with ev_col3:
+                _ev_search = st.text_input("Search text:", key="ev_search")
+            _events_view = _events_all
+            if _ev_category != "All":
+                _events_view = _events_view[_events_view["category"] == _ev_category]
+            if _ev_level != "All":
+                _events_view = _events_view[_events_view["level"] == _ev_level]
+            if _ev_search:
+                _events_view = _events_view[
+                    _events_view["message"].str.contains(_ev_search, case=False, na=False)
+                ]
+            st.dataframe(
+                _events_view.rename(
+                    columns={
+                        "ts": "Time", "level": "Level", "category": "Category",
+                        "message": "Message", "mac_address": "MAC",
+                        "ip_address": "IP", "port": "Port",
+                    }
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+            _prune_days = st.selectbox(
+                "Prune events older than (days):", [30, 90, 180, 365], index=1, key="prune_events_days"
+            )
+            if st.button(
+                "🧹 Prune old events",
+                key="prune_events_btn",
+                disabled=not is_admin_user,
+            ):
+                _deleted = prune_events(days=int(_prune_days))
+                log_event("info", "inventory", f"Pruned {_deleted} audit event(s) older than {_prune_days} days")
+                st.success(f"Deleted {_deleted} event(s).")
+                st.rerun()
+
+    st.markdown("---")
     st.markdown("#### 👥 Local Users")
     if not is_admin_user:
         st.info("Only administrators can manage local user accounts.")
     else:
         users = auth.list_users()
         if users:
-            st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(users), width="stretch", hide_index=True)
         else:
             st.caption("No users found.")
 
@@ -1330,7 +2444,7 @@ with tab_maintenance:
                 )
                 uc1, uc2 = st.columns(2)
                 with uc1:
-                    if st.button("Reset password", key="reset_user_button", use_container_width=True):
+                    if st.button("Reset password", key="reset_user_button", width="stretch"):
                         ok, message = auth.admin_reset_password(
                             selected_username, reset_password
                         )
@@ -1345,7 +2459,7 @@ with tab_maintenance:
                     if st.button(
                         toggle_label,
                         key="toggle_user_button",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=selected_username == current_user.get("username"),
                     ):
                         ok, message = auth.set_user_disabled(

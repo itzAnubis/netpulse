@@ -4,7 +4,9 @@
 Windows-only Streamlit dashboard for LAN inventory, credentials, local service monitoring, and firewall-based client blocking.
 `app.py` is the entire UI; `scanner.py` = discovery/diagnostics; `db.py` = SQLite layer;
 `oui.py` = MAC vendor lookup; `exporter.py` = Word/Excel reports; `auth.py` = offline login;
-`sessions.py` = local listeners/clients; `access_control.py` = Windows Firewall policies.
+`sessions.py` = local listeners/clients; `access_control.py` = Windows Firewall policies;
+`proximity.py` = latency-profile collection + clustering/MDS + topology graph
+(build_topology_graph, spring_layout Fruchterman–Reingold) for the Proximity Map.
 
 ## Run / verify
 - `python -m streamlit run app.py` (reads `.streamlit/config.toml`: 0.0.0.0:8501, headless).
@@ -36,7 +38,14 @@ Windows-only Streamlit dashboard for LAN inventory, credentials, local service m
 ## Data layer
 - `devices_cache.db` (repo root) is the live inventory and stores remote credentials in plaintext. It is gitignored; do not delete, regenerate, or commit it.
 - Schema creation and migrations live inline in `db.init_db()` (`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info`/`ALTER TABLE`). Add columns there; there is no migration tool.
-- Tables: `devices`, `device_ips`, `free_ips`, `oui_cache`, `oui_meta`, `users`, `login_attempts`, `service_clients`, `access_policies`, `events`.
+- Tables: `devices`, `device_ips`, `free_ips`, `oui_cache`, `oui_meta`, `users`, `login_attempts`, `service_clients`, `access_policies`, `events`, `settings`, `device_status_history`, `latency_samples`.
+- `devices` also carries `tags` (comma-separated) and `confirmed` (0/1) columns; both are added by the inline migration list. `tags` is editable in the Devices grid and used by bulk tag actions; `confirmed=0` + empty `custom_name` = "unrecognized device" (KPI + confirm flow + policy templates).
+- Settings live in the `settings` key/value table, seeded from `db.DEFAULT_SETTINGS` on init (`ping_count`, `prune_days`, `wol_port`, `notify_new_devices`, `auto_reconcile`). Read with `get_setting`/`get_setting_int`, write with `set_setting` from the Dashboard Settings expander in Maintenance.
+- `db.get_device_detail(mac)` returns the device row, `device_ips` history, and recent events for one MAC (case/format tolerant via `normalize_mac`).
+- Every scan runs `db.compute_scan_diff()` BEFORE `upsert_devices()`, logs each change as an event, stores the summary in `st.session_state["last_scan_diff"]`, and appends a per-device snapshot via `record_device_status_history()` (90-day retention). `get_status_history()` feeds the inspector's uptime strip.
+- `save_latency_samples()`/`get_latest_latency_snapshot()` back the Proximity Map; sweep results are stored so the map survives restarts.
+- Backups: `backup_database()` uses `VACUUM INTO` into `backups/devices_cache_*.db` (never touches the live file); `restore_database()` renames the live db + `-wal`/`-shm` aside with a timestamped `.bak` suffix before copying the backup over — it is only safe when no other connection holds the file, so it is admin-only with a confirmation checkbox.
+- `restore_database()` runs `PRAGMA wal_checkpoint(TRUNCATE)` on an explicitly closed connection first (sqlite3 context managers commit but do NOT close — a left-open connection locks the file on Windows).
 - Canonical MAC form is lowercase dash-separated (`utils.normalize_mac`); `db.py` and `scanner.py` both use it.
 - Timestamps are naive local `"%Y-%m-%d %H:%M:%S"` strings; `prune_offline_devices()` compares them lexically, so keep the format.
 - OUI lookup order: local `OFFLINE_OUI` dict → `oui_cache` → "Generic Device". `load_oui_csv()` reloads when `oui_meta.source_fingerprint` does not match `data/oui.csv.gz`.
@@ -45,6 +54,8 @@ Windows-only Streamlit dashboard for LAN inventory, credentials, local service m
 ## Access control
 - `access_control.py` builds and runs `New-NetFirewallRule` / `Remove-NetFirewallRule` under the `NetInv` group. It must run elevated; without Windows admin, controls are read-only.
 - Policies are desired state in `access_policies`; actual rules are applied/removed explicitly or via "Reconcile". Don't apply rules at import time.
+- Drift: `classify_policy_drift(policies, managed_rules)` is pure and unit-tested; the tab caches the PowerShell rule listing in `st.session_state["managed_rules"]` (refresh button). "Fix drift" applies missing / removes orphaned rules only.
+- Auto-reconcile (Settings toggle, default off) runs once per session via the `st.session_state["auto_reconcile_done"]` flag, inside the Access tab render — never at import time.
 - Blocking is IP-based (MAC is stored for identity) and only affects traffic to/from this PC. Existing TCP sessions may survive a block.
 - Safety: refuse loopback/unspecified/multicast, and the Services tab refuses to block the dashboard's own port (`server.port`).
 - Audit changes with `db.log_event()`.

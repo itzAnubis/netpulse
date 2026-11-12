@@ -132,6 +132,46 @@ def list_managed_rules() -> List[str]:
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
+# Human-readable labels for classify_policy_drift() results.
+DRIFT_LABELS = {
+    "applied": "✅ Applied",
+    "missing": "⚠️ Missing",
+    "orphaned": "🧟 Orphaned rule",
+    "off": "➖ Disabled",
+}
+
+
+def classify_policy_drift(
+    policies: List[Dict[str, Any]], managed_rules: List[str]
+) -> Dict[int, str]:
+    """
+    Pure function comparing desired policy state with the actual firewall rules.
+    Returns {policy_id: state} where state is one of:
+      "applied"   enabled and the rule is present
+      "missing"   enabled but the rule is absent
+      "orphaned"  disabled but the rule is still present
+      "off"       disabled and the rule is absent
+    """
+    managed = set(managed_rules or [])
+    states: Dict[int, str] = {}
+    for policy in policies:
+        try:
+            policy_id = int(policy["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        present = rule_name(policy_id) in managed
+        enabled = bool(policy.get("enabled"))
+        if enabled and present:
+            states[policy_id] = "applied"
+        elif enabled and not present:
+            states[policy_id] = "missing"
+        elif not enabled and present:
+            states[policy_id] = "orphaned"
+        else:
+            states[policy_id] = "off"
+    return states
+
+
 def remove_all_managed_rules() -> Tuple[bool, str]:
     if not is_windows_admin():
         return False, "The dashboard is not running as Administrator."
