@@ -196,6 +196,119 @@ def cluster_devices(dist_matrix: np.ndarray, eps: float = 1.0, min_pts: int = 2)
     return labels
 
 
+def _labels_from_merges(merges: List[Tuple[int, int]], n: int) -> List[int]:
+    """Replays union-find merges and numbers the resulting groups 0..k-1."""
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in merges:
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            parent[root_b] = root_a
+
+    numbering: Dict[int, int] = {}
+    labels: List[int] = []
+    for i in range(n):
+        root = find(i)
+        if root not in numbering:
+            numbering[root] = len(numbering)
+        labels.append(numbering[root])
+    return labels
+
+
+def _auto_group_count(
+    heights: Sequence[float],
+    n: int,
+    max_groups: int,
+    min_jump_fraction: float,
+) -> int:
+    """
+    Picks the group count from the merge-height sequence (average linkage
+    produces non-decreasing heights). The cut goes where the largest absolute
+    jump sits relative to the total merge span, i.e. where devices stop being
+    "alike" and only link because everything eventually merges. Returns 1 when
+    no jump is large enough to matter (ties and small noise are ignored).
+    """
+    h = np.asarray(heights, dtype=float)
+    if h.size < 2:
+        return 1
+    # After merge index i there are n - i - 1 groups; restrict the cut to
+    # 2..max_groups so noisy first/last merges cannot win.
+    lo = max(0, n - max_groups - 1)
+    hi = n - 3
+    if hi < lo:
+        return 1
+    span = max(float(h[-1] - h[0]), 1e-9)
+    gaps = np.array([h[i + 1] - h[i] for i in range(lo, hi + 1)], dtype=float)
+    best = int(np.argmax(gaps))
+    if float(gaps[best]) / span < float(min_jump_fraction):
+        return 1
+    return int(n - (lo + best) - 1)
+
+
+def agglomerative_clusters(
+    dist_matrix: np.ndarray,
+    n_clusters: Optional[int] = None,
+    max_auto_clusters: int = 8,
+    min_jump_fraction: float = 0.35,
+) -> List[int]:
+    """
+    Average-linkage agglomerative clustering over a precomputed distance
+    matrix (pure numpy, deterministic, no noise: every device gets a group).
+
+    Unlike DBSCAN this cannot chain a single dense blob into one group: it
+    keeps splitting at the largest average-distance jump. `n_clusters=None`
+    auto-detects the group count (1..max_auto_clusters, 1 = no clear
+    structure); an explicit value forces exactly that many groups.
+    """
+    d = np.asarray(dist_matrix, dtype=float)
+    n = int(d.shape[0]) if d.ndim == 2 else 0
+    if n == 0:
+        return []
+    if n == 1:
+        return [0]
+
+    cur = d.astype(float, copy=True)
+    np.fill_diagonal(cur, np.inf)
+    sizes = np.ones(n, dtype=float)
+    active = np.ones(n, dtype=bool)
+    heights: List[float] = []
+    merges: List[Tuple[int, int]] = []
+
+    for _ in range(n - 1):
+        masked = np.where(active[:, None] & active[None, :], cur, np.inf)
+        flat = int(np.argmin(masked))
+        i, j = divmod(flat, n)
+        heights.append(float(masked[i, j]))
+        merges.append((i, j))
+
+        size_i, size_j = sizes[i], sizes[j]
+        total = size_i + size_j
+        # Average linkage: size-weighted mean distance to every other group.
+        mask = active & (np.arange(n) != i) & (np.arange(n) != j)
+        cur[i, mask] = (size_i * cur[i, mask] + size_j * cur[j, mask]) / total
+        cur[mask, i] = cur[i, mask]
+        sizes[i] = total
+        cur[i, :] = np.where(active, cur[i, :], np.inf)
+        cur[:, i] = cur[i, :]
+        cur[i, i] = np.inf
+        cur[j, :] = np.inf
+        cur[:, j] = np.inf
+        active[j] = False
+
+    if n_clusters is None:
+        groups = _auto_group_count(heights, n, max_auto_clusters, min_jump_fraction)
+    else:
+        groups = int(n_clusters)
+    groups = max(1, min(groups, n))
+    return _labels_from_merges(merges[: n - groups], n)
+
+
 def mds_layout(dist_matrix: np.ndarray, dims: int = 2) -> np.ndarray:
     """
     Classical multidimensional scaling: 2D coordinates that best preserve the
@@ -224,23 +337,59 @@ def build_proximity_report(
     metrics: List[Dict[str, float]],
     subnets: Sequence[str],
     k: int = 4,
-    eps: float = 1.0,
-    min_pts: int = 2,
+    n_groups: Optional[int] = None,
+    max_auto_clusters: int = 8,
 ) -> Dict[str, object]:
     """Runs the full analysis chain and returns coordinates/labels/neighbours."""
     dist = pairwise_distance_matrix(metrics, subnets)
     return {
         "distances": dist,
         "coords": mds_layout(dist),
-        "labels": cluster_devices(dist, eps=eps, min_pts=min_pts),
+        "labels": agglomerative_clusters(
+            dist, n_clusters=n_groups, max_auto_clusters=max_auto_clusters
+        ),
         "neighbors": knn_order(dist, k=k),
     }
 
 
 # ----------------- TOPOLOGY GRAPH (node-link view) -----------------
 
-# Tags that turn a real device into the hub node for its group.
-HUB_TAG_NAMES = {"ap", "access point", "router", "switch", "wifi", "wlan"}
+# Tags that turn a real device into a hub (AP/switch) node.
+HUB_TAG_NAMES = {"ap", "access point", "router", "switch", "wifi", "wlan", "gateway"}
+
+# Vendors that make LAN infrastructure. Matched case-insensitively against the
+# OUI vendor string so real access points/switches/routers become hub nodes
+# without the user having to tag every one of them.
+INFRA_VENDOR_HINTS = (
+    "ubiquiti", "unifi", "cisco", "meraki", "aruba", "ruckus", "netgear",
+    "tp-link", "tplink", "mikrotik", "d-link", "dlink", "zyxel", "engenius",
+    "linksys", "fortinet", "juniper", "extreme networks", "allied telesis",
+    "cambium", "grandstream", "trendnet", "comtrend", "huawei technologies",
+)
+
+# Hostname fragments that name an infrastructure role.
+INFRA_HOSTNAME_HINTS = (
+    "unifi", "accesspoint", "access-point", "access_point", "ap-", "ap_",
+    "switch", "sw-", "router", "gateway", "gw-",
+)
+
+
+def is_infrastructure(
+    vendor: Optional[str] = None,
+    hostname: Optional[str] = None,
+    tags: Optional[Sequence[str]] = None,
+) -> bool:
+    """True when a device looks like an AP/switch/router (tag, vendor, name)."""
+    tag_set = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+    if tag_set & HUB_TAG_NAMES:
+        return True
+    vendor_text = str(vendor or "").strip().lower()
+    if vendor_text and any(hint in vendor_text for hint in INFRA_VENDOR_HINTS):
+        return True
+    host_text = str(hostname or "").strip().lower()
+    if host_text and any(hint in host_text for hint in INFRA_HOSTNAME_HINTS):
+        return True
+    return False
 
 
 def build_topology_graph(
@@ -249,18 +398,26 @@ def build_topology_graph(
     cluster_labels: Sequence[int],
     knn: Sequence[Sequence[int]],
     device_tags: Optional[Sequence[Optional[List[str]]]] = None,
+    device_vendors: Optional[Sequence[Optional[str]]] = None,
+    device_hostnames: Optional[Sequence[Optional[str]]] = None,
+    distances: Optional[np.ndarray] = None,
     max_closest_per_device: int = 1,
 ) -> Dict[str, list]:
     """
     Builds a readable node-link model of the LAN:
 
-      nodes: devices, one hub per cluster (a real device tagged ap/router/switch
-             when present, else a virtual "Switch/AP" node), and one root per
-             subnet acting as the router.
-      edges: "member"    device -> its group hub (or the tagged AP device)
-             "backbone"  hub -> subnet root
+      nodes: real devices, every detected AP/switch/router as its own hub node
+             ("ap"), a virtual "Switch/AP" node only for groups that contain no
+             infrastructure device, and one root per subnet acting as the router.
+      edges: "member"    device -> its nearest AP/switch in the same group
+             "backbone"  AP/switch (or virtual hub) -> subnet root
              "orphan"    unlinked device -> subnet root
              "closest"   dashed k-NN links between device pairs
+
+    Infrastructure is detected from tags (`ap`, `switch`, ...), the vendor
+    string (Ubiquiti, Cisco, Aruba, ...) and hostname fragments (unifi,
+    switch, ...). When several APs share a group, each device attaches to the
+    closest one using `distances` (the pairwise latency matrix).
 
     All node ids are strings; positions come from spring_layout().
     """
@@ -268,11 +425,20 @@ def build_topology_graph(
     nodes: List[Dict[str, object]] = []
     edges: List[Dict[str, str]] = []
 
+    infra = [
+        is_infrastructure(
+            vendor=device_vendors[i] if device_vendors else None,
+            hostname=device_hostnames[i] if device_hostnames else None,
+            tags=device_tags[i] if device_tags else None,
+        )
+        for i in range(n)
+    ]
+
     for i in range(n):
         nodes.append(
             {
                 "id": f"dev{i}",
-                "kind": "device",
+                "kind": "ap" if infra[i] else "device",
                 "label": str(device_names[i]),
                 "subnet": str(subnets[i]),
                 "group": int(cluster_labels[i]),
@@ -301,22 +467,28 @@ def build_topology_graph(
             roots[subnet] = root_id
         return roots[subnet]
 
+    # Every AP/switch/router carries its own backbone link to the router.
+    for i in range(n):
+        if infra[i]:
+            edges.append(
+                {"source": f"dev{i}", "target": _root_for(str(subnets[i])), "kind": "backbone"}
+            )
+
     for lbl in sorted(cluster_members):
         members = cluster_members[lbl]
-        hub_device = None
-        if device_tags:
+        infra_here = [m for m in members if infra[m]]
+        if infra_here:
+            # Devices attach to the nearest AP/switch of their group.
             for m in members:
-                tags = {str(t).strip().lower() for t in (device_tags[m] or [])}
-                if tags & HUB_TAG_NAMES:
-                    hub_device = m
-                    break
-        if hub_device is not None:
-            # The tagged device *is* the AP/switch: connect members straight to it.
-            nodes[hub_device]["kind"] = "ap"
-            hub_id = f"dev{hub_device}"
-            for m in members:
-                if m != hub_device:
-                    edges.append({"source": f"dev{m}", "target": hub_id, "kind": "member"})
+                if infra[m]:
+                    continue
+                target = infra_here[0]
+                if distances is not None:
+                    try:
+                        target = min(infra_here, key=lambda hub: float(distances[m][hub]))
+                    except (IndexError, TypeError, ValueError):
+                        target = infra_here[0]
+                edges.append({"source": f"dev{m}", "target": f"dev{target}", "kind": "member"})
         else:
             hub_id = f"hub{lbl}"
             nodes.append(
@@ -330,11 +502,14 @@ def build_topology_graph(
             )
             for m in members:
                 edges.append({"source": f"dev{m}", "target": hub_id, "kind": "member"})
-        edges.append({"source": hub_id, "target": _root_for(str(subnets[members[0]])), "kind": "backbone"})
+            edges.append(
+                {"source": hub_id, "target": _root_for(str(subnets[members[0]])), "kind": "backbone"}
+            )
 
-    # Unlinked (noise) devices fall back to their subnet root.
+    # Unlinked (noise) devices fall back to their subnet root; APs already have
+    # a backbone link, so they must not get a duplicate orphan edge.
     for i, lbl in enumerate(cluster_labels):
-        if lbl < 0:
+        if lbl < 0 and not infra[i]:
             edges.append({"source": f"dev{i}", "target": _root_for(str(subnets[i])), "kind": "orphan"})
 
     # Dashed "closest pair" links from the k-NN graph (deduped, capped per device).
@@ -349,6 +524,108 @@ def build_topology_graph(
                 edges.append({"source": f"dev{i}", "target": f"dev{j}", "kind": "closest"})
 
     return {"nodes": nodes, "edges": edges}
+
+
+def radial_layout(
+    graph: Dict[str, list],
+    root_radius: float = 0.16,
+    hub_radius: float = 0.58,
+    device_radius: float = 1.0,
+) -> Dict[str, Tuple[float, float]]:
+    """
+    Radial (sunburst) layout for a hub-and-spoke network.
+
+    The router sits in the middle, the APs/switches form a ring around it and
+    the devices form an outer arc around the AP they hang off. Unlike a force
+    simulation this never stacks nodes on top of each other, which is what
+    happens as soon as one switch carries dozens of devices.
+
+    Returns a mapping node id -> (x, y).
+    """
+    nodes = graph.get("nodes", [])
+    edges = graph.get("edges", [])
+    if not nodes:
+        return {}
+
+    node_by_id = {n["id"]: n for n in nodes}
+    parent: Dict[str, str] = {}
+    for edge in edges:
+        if edge.get("kind") in ("member", "backbone", "orphan"):
+            parent.setdefault(edge["source"], edge["target"])
+
+    children: Dict[str, List[str]] = defaultdict(list)
+    for node in nodes:
+        if node["id"] in parent:
+            children[parent[node["id"]]].append(node["id"])
+
+    positions: Dict[str, Tuple[float, float]] = {}
+
+    def _radius_for(node_id: str) -> float:
+        kind = node_by_id[node_id].get("kind")
+        if kind == "root":
+            return root_radius
+        if kind in ("ap", "hub"):
+            return hub_radius
+        return device_radius
+
+    roots = [n["id"] for n in nodes if n.get("kind") == "root"]
+    if not roots:
+        roots = [n["id"] for n in nodes if n["id"] not in parent]
+    if not roots:
+        roots = [nodes[0]["id"]]
+
+    root_count = len(roots)
+    root_sector = 2 * np.pi / root_count
+
+    for root_index, root_id in enumerate(roots):
+        root_angle = np.pi / 2 + root_sector * root_index
+        positions[root_id] = (
+            root_radius * float(np.cos(root_angle)),
+            root_radius * float(np.sin(root_angle)),
+        )
+        kids = sorted(children.get(root_id, []))
+        if not kids:
+            continue
+        kid_sector = root_sector / len(kids)
+        for kid_index, kid_id in enumerate(kids):
+            kid_angle = root_angle - root_sector / 2 + kid_sector * (kid_index + 0.5)
+            kid_radius = _radius_for(kid_id)
+            positions[kid_id] = (
+                kid_radius * float(np.cos(kid_angle)),
+                kid_radius * float(np.sin(kid_angle)),
+            )
+            grandkids = sorted(children.get(kid_id, []))
+            if not grandkids:
+                continue
+            grand_sector = kid_sector / len(grandkids)
+            for grand_index, grand_id in enumerate(grandkids):
+                grand_angle = (
+                    kid_angle - kid_sector / 2 + grand_sector * (grand_index + 0.5)
+                )
+                grand_radius = _radius_for(grand_id)
+                positions[grand_id] = (
+                    grand_radius * float(np.cos(grand_angle)),
+                    grand_radius * float(np.sin(grand_angle)),
+                )
+
+    # Anything not reachable from a root (defensive) goes on the outer ring.
+    orphans = [n["id"] for n in nodes if n["id"] not in positions]
+    if orphans:
+        step = 2 * np.pi / len(orphans)
+        for index, node_id in enumerate(orphans):
+            angle = step * index
+            positions[node_id] = (
+                device_radius * float(np.cos(angle)),
+                device_radius * float(np.sin(angle)),
+            )
+
+    array = np.array([positions[n["id"]] for n in nodes], dtype=float)
+    # Keep the sunburst centred on the origin (only scale, never translate, so
+    # the rings stay circular) and normalise it to roughly [-1, 1].
+    span = float(np.abs(array).max())
+    if span > 0:
+        array = array / span
+    return {n["id"]: (float(array[i][0]), float(array[i][1])) for i, n in enumerate(nodes)}
 
 
 def spring_layout(

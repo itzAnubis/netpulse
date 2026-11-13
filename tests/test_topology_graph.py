@@ -82,7 +82,167 @@ def test_graph_empty_and_single_device():
     assert proximity.build_topology_graph([], [], [], []) == {"nodes": [], "edges": []}
 
 
-# ----------------- spring layout -----------------
+# ----------------- infrastructure detection -----------------
+
+
+def test_is_infrastructure_detects_tags_vendors_hostnames():
+    assert proximity.is_infrastructure(tags=["ap"])
+    assert proximity.is_infrastructure(tags=["Switch"])
+    assert proximity.is_infrastructure(vendor="Ubiquiti Networks")
+    assert proximity.is_infrastructure(vendor="cisco systems, inc")
+    assert proximity.is_infrastructure(hostname="unifi-ap-lobby")
+    assert proximity.is_infrastructure(hostname="SW-CORE-1")
+    # Ordinary clients are not infrastructure.
+    assert not proximity.is_infrastructure(vendor="Dell Inc.", hostname="DESKTOP-ABC123")
+    assert not proximity.is_infrastructure()
+    assert not proximity.is_infrastructure(vendor="HP Inc.", tags=["office"])
+
+
+def test_graph_makes_every_detected_ap_a_hub():
+    names, subnets, labels, knn = _graph_inputs()
+    vendors = ["Ubiquiti Networks", "Ubiquiti Networks", "Dell Inc.",
+               "Dell Inc.", "Dell Inc.", "Dell Inc."]
+    graph = proximity.build_topology_graph(
+        names, subnets, labels, knn, device_vendors=vendors
+    )
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    assert nodes["dev0"]["kind"] == "ap"
+    assert nodes["dev1"]["kind"] == "ap"
+    assert nodes["dev2"]["kind"] == "device"
+    # Group 0 has real APs, so no virtual hub is created for it.
+    assert "hub0" not in nodes
+    # Each AP carries its own backbone.
+    kinds = {(e["source"], e["target"], e["kind"]) for e in graph["edges"]}
+    assert ("dev0", "root0", "backbone") in kinds
+    assert ("dev1", "root0", "backbone") in kinds
+
+
+def test_graph_attaches_members_to_nearest_ap():
+    names = ["ap-left", "ap-right", "near-left", "near-right"]
+    subnets = ["s"] * 4
+    labels = [0, 0, 0, 0]
+    knn = [[2], [3], [0], [1]]
+    vendors = ["Ubiquiti Networks", "Ubiquiti Networks", "Dell Inc.", "Dell Inc."]
+    distances = np.array(
+        [
+            [0.0, 5.0, 0.2, 4.0],
+            [5.0, 0.0, 4.0, 0.3],
+            [0.2, 4.0, 0.0, 3.0],
+            [4.0, 0.3, 3.0, 0.0],
+        ]
+    )
+    graph = proximity.build_topology_graph(
+        names, subnets, labels, knn, device_vendors=vendors, distances=distances
+    )
+    member_edges = {
+        (e["source"], e["target"]) for e in graph["edges"] if e["kind"] == "member"
+    }
+    assert ("dev2", "dev0") in member_edges  # near-left -> ap-left
+    assert ("dev3", "dev1") in member_edges  # near-right -> ap-right
+
+
+def test_graph_unlinked_ap_gets_backbone_not_orphan():
+    names = ["loner-ap", "loner-pc"]
+    subnets = ["s", "s"]
+    labels = [-1, -1]
+    knn = [[], []]
+    vendors = ["Ubiquiti Networks", "Dell Inc."]
+    graph = proximity.build_topology_graph(names, subnets, labels, knn, device_vendors=vendors)
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    assert nodes["dev0"]["kind"] == "ap"
+    kinds = [(e["source"], e["target"], e["kind"]) for e in graph["edges"]]
+    assert ("dev0", "root0", "backbone") in kinds
+    assert ("dev1", "root0", "orphan") in kinds
+    # The AP must not also get an orphan edge (double line on the same path).
+    assert ("dev0", "root0", "orphan") not in kinds
+
+
+# ----------------- radial layout -----------------
+
+
+def test_radial_layout_places_every_node():
+    names, subnets, labels, knn = _graph_inputs()
+    graph = proximity.build_topology_graph(names, subnets, labels, knn)
+    pos = proximity.radial_layout(graph)
+    assert set(pos) == {n["id"] for n in graph["nodes"]}
+    assert all(len(p) == 2 for p in pos.values())
+    assert all(np.isfinite(p).all() for p in pos.values())
+
+
+def test_radial_layout_rings_hubs_inside_devices():
+    names, subnets, labels, knn = _graph_inputs()
+    graph = proximity.build_topology_graph(names, subnets, labels, knn)
+    pos = proximity.radial_layout(graph)
+    nodes = {n["id"]: n for n in graph["nodes"]}
+
+    def _radius(node_id):
+        return float(np.linalg.norm(pos[node_id]))
+
+    root_radius = min(_radius(nid) for nid, n in nodes.items() if n["kind"] == "root")
+    hub_radius = min(_radius(nid) for nid, n in nodes.items() if n["kind"] == "hub")
+    device_radius = min(_radius(nid) for nid, n in nodes.items() if n["kind"] == "device")
+    assert root_radius < hub_radius < device_radius
+
+
+def test_radial_layout_devices_sit_near_their_hub():
+    # Two APs, each with two devices: every device must sit angularly closer
+    # to its own AP than to the other one.
+    names = ["ap1", "ap2", "d1", "d2", "d3", "d4"]
+    subnets = ["s"] * 6
+    labels = [0, 0, 0, 0, 0, 0]
+    knn = [[2], [4], [0], [0], [1], [1]]
+    tags = [["ap"], ["ap"], [], [], [], []]
+    distances = np.array(
+        [
+            [0.0, 5.0, 0.1, 0.2, 4.0, 4.1],
+            [5.0, 0.0, 4.0, 4.1, 0.1, 0.2],
+            [0.1, 4.0, 0.0, 0.1, 3.0, 3.1],
+            [0.2, 4.1, 0.1, 0.0, 3.1, 3.0],
+            [4.0, 0.1, 3.0, 3.1, 0.0, 0.1],
+            [4.1, 0.2, 3.1, 3.0, 0.1, 0.0],
+        ]
+    )
+    graph = proximity.build_topology_graph(
+        names, subnets, labels, knn, device_tags=tags, distances=distances
+    )
+    pos = proximity.radial_layout(graph)
+
+    def _angle(node_id):
+        point = np.array(pos[node_id])
+        return float(np.arctan2(point[1], point[0]))
+
+    def _delta(a, b):
+        return abs((a - b + np.pi) % (2 * np.pi) - np.pi)
+
+    hub1, hub2 = _angle("dev0"), _angle("dev1")
+    assert _delta(hub1, hub2) > 0.2  # the two APs are visually apart
+    for device, own_hub, other_hub in (
+        ("dev2", hub1, hub2),
+        ("dev3", hub1, hub2),
+        ("dev4", hub2, hub1),
+        ("dev5", hub2, hub1),
+    ):
+        assert _delta(_angle(device), own_hub) < _delta(_angle(device), other_hub)
+        # Devices sit on the outer ring, the AP on the inner one.
+        assert np.linalg.norm(np.array(pos[device])) > np.linalg.norm(np.array(pos["dev0"]))
+
+
+def test_radial_layout_spreads_single_hub_devices_around_it():
+    names = ["ap", "d1", "d2", "d3"]
+    subnets = ["s"] * 4
+    labels = [0, 0, 0, 0]
+    knn = [[1], [0], [0], [0]]
+    tags = [["ap"], [], [], []]
+    graph = proximity.build_topology_graph(names, subnets, labels, knn, device_tags=tags)
+    pos = proximity.radial_layout(graph)
+    points = np.array([pos[f"dev{i}"] for i in (1, 2, 3)])
+    # Spread out, not stacked on one spot.
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        assert np.linalg.norm(points[a] - points[b]) > 0.01
+
+
+def test_radial_layout_handles_empty_graph():
+    assert proximity.radial_layout({"nodes": [], "edges": []}) == {}
 
 
 def _edge_index(graph):

@@ -5,8 +5,10 @@ Windows-only Streamlit dashboard for LAN inventory, credentials, local service m
 `app.py` is the entire UI; `scanner.py` = discovery/diagnostics; `db.py` = SQLite layer;
 `oui.py` = MAC vendor lookup; `exporter.py` = Word/Excel reports; `auth.py` = offline login;
 `sessions.py` = local listeners/clients; `access_control.py` = Windows Firewall policies;
-`proximity.py` = latency-profile collection + clustering/MDS + topology graph
-(build_topology_graph, spring_layout Fruchterman–Reingold) for the Proximity Map.
+`proximity.py` = latency-profile collection + distance matrix + grouping
+(agglomerative_clusters, auto group count) + topology graph
+(build_topology_graph, is_infrastructure vendor/hostname/tag detection,
+radial_layout sunburst, spring_layout Fruchterman–Reingold) for the Proximity Map.
 
 ## Run / verify
 - `python -m streamlit run app.py` (reads `.streamlit/config.toml`: 0.0.0.0:8501, headless).

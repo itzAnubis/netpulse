@@ -158,9 +158,64 @@ def test_mds_layout_symmetric_input_is_finite():
 def test_build_proximity_report_combines_everything():
     metrics = _two_group_metrics()
     subnets = ["a"] * 3 + ["b"] * 3
-    report = proximity.build_proximity_report(metrics, subnets, k=2, eps=1.0, min_pts=2)
+    report = proximity.build_proximity_report(metrics, subnets, k=2)
     assert set(report) == {"distances", "coords", "labels", "neighbors"}
     assert report["coords"].shape == (6, 2)
     assert len(report["labels"]) == 6
     assert len(report["neighbors"]) == 6
     assert all(len(nb) == 2 for nb in report["neighbors"])
+
+
+# ----------------- agglomerative clustering -----------------
+
+
+def test_agglomerative_separates_two_clear_groups():
+    dist = proximity.pairwise_distance_matrix(
+        _two_group_metrics(), ["a"] * 3 + ["b"] * 3
+    )
+    labels = proximity.agglomerative_clusters(dist, n_clusters=2)
+    assert labels[0] == labels[1] == labels[2]
+    assert labels[3] == labels[4] == labels[5]
+    assert labels[0] != labels[3]
+
+
+def test_agglomerative_auto_detects_two_groups():
+    dist = proximity.pairwise_distance_matrix(
+        _two_group_metrics(), ["a"] * 3 + ["b"] * 3
+    )
+    labels = proximity.agglomerative_clusters(dist)
+    assert len(set(labels)) == 2
+    assert labels[0] == labels[1] == labels[2]
+    assert labels[3] == labels[4] == labels[5]
+
+
+def test_agglomerative_every_device_gets_a_group():
+    dist = proximity.pairwise_distance_matrix(
+        [_metrics(1, 0, 1), _metrics(2, 0, 1), _metrics(90, 20, 8)], ["s", "s", "o"]
+    )
+    labels = proximity.agglomerative_clusters(dist)
+    assert all(label >= 0 for label in labels)  # no "noise" labels
+    assert labels[0] == labels[1]
+
+
+def test_agglomerative_uniform_data_stays_one_group():
+    # Identical profiles: no meaningful jump, so auto keeps a single group.
+    metrics = [_metrics(5, 0, 0)] * 5
+    dist = proximity.pairwise_distance_matrix(metrics, ["s"] * 5)
+    labels = proximity.agglomerative_clusters(dist)
+    assert labels == [0] * 5
+
+
+def test_agglomerative_forces_requested_count_and_clamps():
+    dist = proximity.pairwise_distance_matrix(
+        _two_group_metrics(), ["a"] * 3 + ["b"] * 3
+    )
+    assert len(set(proximity.agglomerative_clusters(dist, n_clusters=3))) == 3
+    # More groups than devices is clamped to one device per group.
+    labels = proximity.agglomerative_clusters(dist, n_clusters=99)
+    assert len(set(labels)) == 6
+
+
+def test_agglomerative_edge_sizes():
+    assert proximity.agglomerative_clusters(np.zeros((0, 0))) == []
+    assert proximity.agglomerative_clusters(np.zeros((1, 1))) == [0]

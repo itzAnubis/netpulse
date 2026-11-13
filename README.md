@@ -28,11 +28,20 @@ service monitoring, and Windows Firewall based client blocking.
   auto-reconcile on elevated session start, and one-click block templates for
   unconfirmed devices.
 - **Latency Proximity Map**: measures RTT/jitter/hop profiles per device from
-  this PC, clusters devices with similar profiles (usually = same switch or
+  this PC, groups devices with similar profiles (usually = same switch or
   access point), and draws a **node-link graph**: devices → switch/AP hubs →
   subnet router, with dashed closest-latency (k-NN) links between devices.
-  A device tagged `ap`/`router`/`switch` becomes the real hub for its group.
-  Pan/zoom interactive; group tables and per-device k-nearest neighbours below.
+  Real APs/switches are detected automatically from the vendor string
+  (Ubiquiti, Cisco, Aruba, …), hostname, or an `ap`/`router`/`switch` tag —
+  every one of them becomes its own hub node, and devices attach to the
+  nearest one by latency distance. Switches that never answer a ping are
+  still drawn (marked `*`) and listed in a "known switches / access points"
+  table, so nothing is hidden.
+  Grouping is average-linkage agglomerative clustering: "Auto" splits at the
+  largest latency gap, "Fixed number of groups" forces an exact count.
+  Layout is a radial sunburst (readable, never stacks nodes) with an optional
+  force-directed view. Pan/zoom interactive; group tables and per-device
+  k-nearest neighbours below.
 - Word/Excel/CSV reports; passwords are redacted unless explicitly included.
   CSV device import (same format as the export) with MAC validation.
 - One-click **database backup/restore** (VACUUM INTO copies under `backups/`)

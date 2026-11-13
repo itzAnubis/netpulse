@@ -1357,20 +1357,30 @@ with tab_proximity:
             else _online_df[_online_df["subnet_label"] == _prox_scope]
         )
 
-        pcol1, pcol2, pcol3, pcol4 = st.columns(4)
+        pcol1, pcol2, pcol3, pcol4, pcol5 = st.columns(5)
         with pcol1:
             prox_count = st.number_input(
                 "Pings per device:", 1, 10,
                 value=get_setting_int("ping_count", 4), key="prox_count",
             )
         with pcol2:
-            prox_eps = st.slider(
-                "Cluster distance (eps):", 0.2, 3.0, 1.0, 0.1, key="prox_eps",
-                help="Lower values create stricter, smaller groups.",
+            prox_group_mode = st.selectbox(
+                "Grouping:", ["Auto (detect groups)", "Fixed number of groups"],
+                key="prox_group_mode",
+                help="Auto splits at the largest latency gap. Fixed forces exactly N groups.",
             )
         with pcol3:
-            prox_minpts = st.slider("Min group size:", 2, 5, 2, key="prox_minpts")
+            prox_groups = st.number_input(
+                "Groups:", 2, 10, 3, key="prox_groups",
+                disabled=prox_group_mode == "Auto (detect groups)",
+            )
         with pcol4:
+            prox_layout = st.selectbox(
+                "Layout:", ["Radial (readable)", "Force-directed"],
+                key="prox_layout",
+                help="Radial draws a sunburst around each AP. Force-directed is a physics simulation.",
+            )
+        with pcol5:
             prox_k = st.slider("Neighbours per device:", 1, 8, 4, key="prox_k")
 
         if st.button(
@@ -1431,8 +1441,7 @@ with tab_proximity:
                     _prox_metrics,
                     lat_df["subnet_label"].tolist(),
                     k=int(prox_k),
-                    eps=float(prox_eps),
-                    min_pts=int(prox_minpts),
+                    n_groups=None if prox_group_mode == "Auto (detect groups)" else int(prox_groups),
                 )
                 lat_df["group_label"] = [
                     "Unlinked" if lbl < 0 else f"Group {lbl + 1}" for lbl in _report["labels"]
@@ -1444,6 +1453,9 @@ with tab_proximity:
                 )
 
                 # Node-link graph: devices -> switch/AP hubs -> subnet router.
+                # Real APs/switches are detected from tags, vendor (Ubiquiti,
+                # Cisco, ...) and hostname, and each gets its own hub node;
+                # members attach to the nearest one by latency distance.
                 _graph = proximity.build_topology_graph(
                     device_names=lat_df["device_label"].tolist(),
                     subnets=lat_df["subnet_label"].tolist(),
@@ -1453,20 +1465,134 @@ with tab_proximity:
                         [t.strip().lower() for t in str(tags).split(",") if t.strip()]
                         for tags in lat_df["tags"].fillna("").tolist()
                     ],
-                )
-                _id_to_idx = {node["id"]: i for i, node in enumerate(_graph["nodes"])}
-                _edge_pairs = [
-                    [_id_to_idx[e["source"]], _id_to_idx[e["target"]]]
-                    for e in _graph["edges"]
-                    if e["source"] in _id_to_idx and e["target"] in _id_to_idx
-                ]
-                _positions = proximity.spring_layout(
-                    np.array(_edge_pairs, dtype=int), n_nodes=len(_graph["nodes"]), seed=7
+                    device_vendors=lat_df["vendor"].fillna("").tolist(),
+                    device_hostnames=lat_df["hostname"].fillna("").tolist(),
+                    distances=_report["distances"],
                 )
 
+                # Every known AP/switch in the inventory is listed, and the ones
+                # that did not answer the ping sweep are still drawn as hub
+                # nodes (marked "no ping reply") so the topology is complete.
+                _lat_macs = set(lat_df["mac_address"].astype(str))
+                _used_ips = set(lat_df["ip_address"].astype(str))
+                _root_by_subnet = {
+                    node["subnet"]: node["id"]
+                    for node in _graph["nodes"]
+                    if node["kind"] == "root"
+                }
+                _known_infra_rows = []
+                _extra_id = 0
+                if not df_cached.empty:
+                    for _row in df_cached.itertuples(index=False):
+                        _row_tags = [
+                            t.strip().lower()
+                            for t in str(getattr(_row, "tags", "") or "").split(",")
+                            if t.strip()
+                        ]
+                        if not proximity.is_infrastructure(
+                            vendor=getattr(_row, "vendor", ""),
+                            hostname=getattr(_row, "hostname", ""),
+                            tags=_row_tags,
+                        ):
+                            continue
+                        _ip = str(getattr(_row, "current_ip", "") or "")
+                        _vendor = str(getattr(_row, "vendor", "") or "").strip()
+                        _short = _vendor.split(",")[0].split(" ")[0] if _vendor else "AP"
+                        _shown = str(_row.mac_address) in _lat_macs
+                        _status = str(getattr(_row, "status", ""))
+                        # Another device already holds this IP (same box, new MAC)
+                        _duplicate_ip = bool(_ip) and _ip in _used_ips
+                        _known_infra_rows.append(
+                            {
+                                "Device": str(getattr(_row, "custom_name", "") or "")
+                                or str(getattr(_row, "hostname", "") or "Unnamed"),
+                                "IP": _ip or "-",
+                                "Vendor": _vendor or "-",
+                                "Status": _status,
+                                "In graph": "yes" if _shown else (
+                                    "duplicate IP" if _duplicate_ip else
+                                    ("no ping reply" if _status == "Online" else "offline")
+                                ),
+                            }
+                        )
+                        if _shown or not _ip or _duplicate_ip:
+                            continue
+                        # Known AP/switch without latency data: still drawn as a
+                        # hub node so the topology shows every switch we know of.
+                        _subnet = _subnet_of(_ip)
+                        _node_id = f"infra{_extra_id}"
+                        _extra_id += 1
+                        _suffix = "no ping reply" if _status == "Online" else "offline"
+                        _graph["nodes"].append(
+                            {
+                                "id": _node_id,
+                                "kind": "ap",
+                                "label": f"{_short} ({_ip})*",
+                                "note": _suffix,
+                                "subnet": _subnet,
+                                "group": -1,
+                            }
+                        )
+                        _root_id = _root_by_subnet.get(_subnet)
+                        if _root_id is None:
+                            _root_id = f"rootx{_extra_id}"
+                            _graph["nodes"].append(
+                                {
+                                    "id": _root_id,
+                                    "kind": "root",
+                                    "label": f"🌐 {_subnet}",
+                                    "subnet": _subnet,
+                                    "group": -1,
+                                }
+                            )
+                            _root_by_subnet[_subnet] = _root_id
+                        _graph["edges"].append(
+                            {"source": _node_id, "target": _root_id, "kind": "backbone"}
+                        )
+
+                _id_to_idx = {node["id"]: i for i, node in enumerate(_graph["nodes"])}
+                if prox_layout == "Radial (readable)":
+                    _pos_map = proximity.radial_layout(_graph)
+                    _positions = np.array(
+                        [_pos_map[node["id"]] for node in _graph["nodes"]], dtype=float
+                    )
+                else:
+                    _edge_pairs = [
+                        [_id_to_idx[e["source"]], _id_to_idx[e["target"]]]
+                        for e in _graph["edges"]
+                        if e["source"] in _id_to_idx and e["target"] in _id_to_idx
+                    ]
+                    _positions = proximity.spring_layout(
+                        np.array(_edge_pairs, dtype=int), n_nodes=len(_graph["nodes"]), seed=7
+                    )
+
+                # AP/switch nodes get a short, readable label (vendor + IP)
+                # instead of the generic "Unknown / Non-Windows" hostname.
+                for _node in _graph["nodes"]:
+                    if _node["kind"] == "ap" and _node["id"].startswith("dev"):
+                        _idx = int(_node["id"][3:])
+                        _vendor = str(lat_df["vendor"].iloc[_idx] or "").strip()
+                        _short = _vendor.split(",")[0].split(" ")[0] if _vendor else "AP"
+                        _node["label"] = f"{_short} ({lat_df['ip_address'].iloc[_idx]})"
+
                 _nodes_df = pd.DataFrame(_graph["nodes"])
+                _nodes_df["note"] = _nodes_df["id"].map(
+                    {node["id"]: node.get("note", "") for node in _graph["nodes"]}
+                )
                 _nodes_df["x"] = _positions[:, 0]
                 _nodes_df["y"] = _positions[:, 1]
+
+                # Fit the canvas to the layout (force-directed graphs are rarely
+                # square) so the nodes fill the chart instead of floating in a
+                # hard-coded square domain.
+                def _fit_domain(values):
+                    lo, hi = float(np.min(values)), float(np.max(values))
+                    pad = max((hi - lo) * 0.12, 0.08)
+                    return [lo - pad, hi + pad]
+
+                _x_domain = _fit_domain(_positions[:, 0])
+                _y_domain = _fit_domain(_positions[:, 1])
+
                 _nodes_df["group_label"] = _nodes_df.apply(
                     lambda r: "Network" if r["kind"] == "root"
                     else ("Unlinked" if int(r["group"]) < 0 else f"Group {int(r['group']) + 1}"),
@@ -1498,8 +1624,8 @@ with tab_proximity:
                         # NOTE: every layer must hide its axes (axis=None) with the
                         # same fixed domain, or vega-lite 6 crashes on compile
                         # (parseAxesAndHeaders TypeError) and the chart renders blank.
-                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
-                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
                         detail="eid:N",
                         order="ord:O",
                     )
@@ -1510,22 +1636,28 @@ with tab_proximity:
                     alt.Chart(_dashed)
                     .mark_line(strokeDash=[3, 3], color="#999999", opacity=0.6)
                     .encode(
-                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
-                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
                         detail="eid:N",
                         order="ord:O",
                     )
                 )
 
-                _device_nodes = _nodes_df[_nodes_df["kind"].isin(["device", "ap"])].copy()
-                _device_nodes["rtt_median"] = lat_df["rtt_median"].values
-                _device_nodes["hops"] = lat_df["hops"].values
+                # Device metrics are attached by node id (not positionally) so
+                # filtering out AP nodes cannot misalign the values.
+                _nodes_df["rtt_median"] = _nodes_df["id"].map(
+                    {f"dev{i}": v for i, v in enumerate(lat_df["rtt_median"].tolist())}
+                )
+                _nodes_df["hops"] = _nodes_df["id"].map(
+                    {f"dev{i}": v for i, v in enumerate(lat_df["hops"].tolist())}
+                )
+                _device_nodes = _nodes_df[_nodes_df["kind"] == "device"]
                 _device_chart = (
                     alt.Chart(_device_nodes)
                     .mark_circle(size=150, opacity=0.9)
                     .encode(
-                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
-                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
                         color=alt.Color("group_label:N", title="Group"),
                         tooltip=[
                             alt.Tooltip("label:N", title="Device"),
@@ -1537,48 +1669,114 @@ with tab_proximity:
                     )
                 )
 
-                _hub_nodes = _nodes_df[_nodes_df["kind"].isin(["hub", "root"])]
+                # Real APs/switches render as hubs alongside virtual group hubs
+                # and the subnet routers.
+                _hub_nodes = _nodes_df[_nodes_df["kind"].isin(["ap", "hub", "root"])].copy()
+                _hub_nodes["kind_label"] = _hub_nodes["kind"].map(
+                    {
+                        "ap": "AP/switch device",
+                        "hub": "Virtual group hub",
+                        "root": "Router",
+                    }
+                )
                 _hub_chart = (
                     alt.Chart(_hub_nodes)
                     .mark_circle(size=420, opacity=0.95)
                     .encode(
-                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
-                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
                         color=alt.Color(
-                            "kind:N",
+                            "kind_label:N",
                             title="Node type",
-                            scale=alt.Scale(domain=["hub", "root"], range=["#f58231", "#444444"]),
+                            scale=alt.Scale(
+                                domain=["AP/switch device", "Virtual group hub", "Router"],
+                                range=["#e6550d", "#f58231", "#444444"],
+                            ),
                         ),
                         tooltip=[
                             alt.Tooltip("label:N", title="Node"),
-                            alt.Tooltip("kind:N", title="Type"),
+                            alt.Tooltip("kind_label:N", title="Type"),
                             alt.Tooltip("subnet:N", title="Subnet"),
+                            alt.Tooltip("note:N", title="Note"),
                         ],
                     )
                 )
+                # Labels: real APs alternate above/below their node, virtual hubs
+                # and routers sit below, so neighbouring hubs never overlap.
+                _ap_label_nodes = _hub_nodes[_hub_nodes["kind"] == "ap"].copy()
+                _ap_label_nodes["angle"] = np.arctan2(
+                    _ap_label_nodes["y"], _ap_label_nodes["x"]
+                )
+                _side_by_index = {}
+                _prev_angle = None
+                _prev_side = None
+                for _row in _ap_label_nodes.sort_values("angle").itertuples():
+                    _side = "above"
+                    if _prev_angle is not None and abs(float(_row.angle) - _prev_angle) < 0.45:
+                        _side = "below" if _prev_side == "above" else "above"
+                    _side_by_index[_row.Index] = _side
+                    _prev_angle = float(_row.angle)
+                    _prev_side = _side
+                _ap_label_nodes["side"] = _ap_label_nodes.index.map(_side_by_index)
+                _sub_label_nodes = _hub_nodes[_hub_nodes["kind"] != "ap"]
                 _hub_labels = (
-                    alt.Chart(_hub_nodes)
-                    .mark_text(dy=-18, fontSize=11, fontWeight=600)
+                    alt.Chart(_ap_label_nodes[_ap_label_nodes["side"] == "above"])
+                    .mark_text(dy=-16, fontSize=10, fontWeight=600)
                     .encode(
-                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
-                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=[-1.15, 1.15])),
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
+                        text="label:N",
+                    )
+                )
+                _hub_labels_below = (
+                    alt.Chart(_ap_label_nodes[_ap_label_nodes["side"] == "below"])
+                    .mark_text(dy=22, fontSize=10, fontWeight=600)
+                    .encode(
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
+                        text="label:N",
+                    )
+                )
+                _sub_labels = (
+                    alt.Chart(_sub_label_nodes)
+                    .mark_text(dy=22, fontSize=10, fontWeight=600)
+                    .encode(
+                        x=alt.X("x:Q", axis=None, scale=alt.Scale(domain=_x_domain)),
+                        y=alt.Y("y:Q", axis=None, scale=alt.Scale(domain=_y_domain)),
                         text="label:N",
                     )
                 )
 
                 st.altair_chart(
-                    alt.layer(_solid_chart, _dashed_chart, _device_chart, _hub_chart, _hub_labels)
+                    alt.layer(
+                        _solid_chart, _dashed_chart, _device_chart, _hub_chart,
+                        _hub_labels, _hub_labels_below, _sub_labels,
+                    )
                     .resolve_scale(color="independent")
                     .properties(height=540)
                     .interactive(),
                     width="stretch",
                 )
                 st.caption(
-                    "Legend: 🔵 device · 🟠 switch/AP hub (a real device when you tag it "
-                    "`ap`/`router`/`switch`) · ⚫ subnet router · solid line = attached to its hub · "
-                    "short dashed = closest-latency neighbour · long dashed grey = unlinked device "
-                    "fallback to the router. Pan and zoom with the mouse; hover a node for details."
+                    "Legend: 🔵 device · 🟠 AP/switch device (detected by vendor, hostname or an "
+                    "`ap`/`router`/`switch` tag; `*` = no latency data) · 🟠 lighter = virtual group "
+                    "hub · ⚫ subnet router · solid line = attached to its nearest AP/switch in the "
+                    "group · short dashed = closest-latency neighbour · long dashed grey = unlinked "
+                    "device fallback to the router. Pan and zoom with the mouse; hover a node for details."
                 )
+
+                if _known_infra_rows:
+                    st.markdown("**Known switches / access points**")
+                    st.caption(
+                        "Every AP and switch found in the inventory. Ones marked "
+                        "\"no ping reply\" do not answer ICMP, so they have no latency "
+                        "profile — they are drawn in the graph without attached devices. "
+                        "Tag a device with `ap`/`switch`/`router` to force it in, or check "
+                        "the vendor string if a switch is missing here."
+                    )
+                    st.dataframe(
+                        pd.DataFrame(_known_infra_rows), hide_index=True, width="stretch"
+                    )
 
                 _group_summary = (
                     lat_df.groupby("group_label")
