@@ -10,6 +10,13 @@ __pycache__/
 *.db-shm
 *.db-journal
 devices_cache.db
+backups/
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
 
 # Virtual Environment & Editor files
 venv/
@@ -18,8 +25,8 @@ env/
 .vscode/
 .idea/
 
-# Local secrets / certificates (never commit)
-.streamlit/secrets.toml
+# Local secrets / certificates / design archives
 *.pem
 *.key
 *.pfx
+stitch_visual_ip_network_scanner.zip
