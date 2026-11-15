@@ -1,0 +1,138 @@
+@import "tailwindcss";
+
+@theme {
+  --color-inverse-on-surface: #eaf1ff;
+  --color-primary-fixed-dim: #89ceff;
+  --color-on-surface: #0b1c30;
+  --color-on-tertiary-container: #003943;
+  --color-on-primary-fixed: #001e2f;
+  --color-on-primary-container: #003751;
+  --color-on-surface-variant: #3e4850;
+  --color-surface-variant: #d3e4fe;
+  --color-on-background: #0b1c30;
+  --color-on-secondary-fixed-variant: #004b73;
+  --color-outline-variant: #bec8d2;
+  --color-primary-fixed: #c9e6ff;
+  --color-surface-container: #e5eeff;
+  --color-inverse-surface: #213145;
+  --color-secondary-container: #5bb8fe;
+  --color-error: #ba1a1a;
+  --color-surface-dim: #cbdbf5;
+  --color-surface-container-high: #dce9ff;
+  --color-on-primary: #ffffff;
+  --color-tertiary: #00687a;
+  --color-on-tertiary-fixed-variant: #004e5c;
+  --color-surface-container-low: #eff4ff;
+  --color-surface-container-lowest: #ffffff;
+  --color-on-secondary: #ffffff;
+  --color-secondary-fixed: #cce5ff;
+  --color-on-secondary-fixed: #001d31;
+  --color-outline: #6e7881;
+  --color-primary-container: #0ea5e9;
+  --color-secondary: #006398;
+  --color-on-tertiary-fixed: #001f26;
+  --color-surface-container-highest: #d3e4fe;
+  --color-secondary-fixed-dim: #93ccff;
+  --color-surface: #f8f9ff;
+  --color-surface-bright: #f8f9ff;
+  --color-on-error-container: #93000a;
+  --color-on-tertiary: #ffffff;
+  --color-error-container: #ffdad6;
+  --color-primary: #006591;
+  --color-on-error: #ffffff;
+  --color-background: #f8f9ff;
+  --color-surface-tint: #006591;
+  --color-tertiary-fixed-dim: #4cd7f6;
+  --color-on-primary-fixed-variant: #004c6e;
+  --color-tertiary-fixed: #acedff;
+  --color-tertiary-container: #00aac6;
+  --color-on-secondary-container: #00476e;
+  --color-inverse-primary: #89ceff;
+
+  --spacing-space-xs: 0.25rem;
+  --spacing-space-sm: 0.5rem;
+  --spacing-space-md: 1rem;
+  --spacing-space-lg: 1.5rem;
+  --spacing-space-xl: 2rem;
+  --spacing-gutter: 1.5rem;
+  --spacing-gutter-mobile: 0.75rem;
+  --spacing-margin: 2rem;
+  --spacing-margin-mobile: 1rem;
+
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-headline-xl: "Inter", system-ui, sans-serif;
+  --font-headline-lg: "Inter", system-ui, sans-serif;
+  --font-headline-lg-mobile: "Inter", system-ui, sans-serif;
+  --font-headline-md: "Inter", system-ui, sans-serif;
+  --font-body-lg: "Inter", system-ui, sans-serif;
+  --font-body-md: "Inter", system-ui, sans-serif;
+  --font-body-sm: "Inter", system-ui, sans-serif;
+  --font-label-md: "Inter", system-ui, sans-serif;
+  --font-label-sm: "Inter", system-ui, sans-serif;
+  --font-data-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-data-mono-sm: "JetBrains Mono", ui-monospace, monospace;
+
+  --text-headline-xl: 32px;
+  --text-headline-xl--line-height: 40px;
+  --text-headline-xl--letter-spacing: -0.02em;
+  --text-headline-xl--font-weight: 600;
+
+  --text-headline-lg: 24px;
+  --text-headline-lg--line-height: 32px;
+  --text-headline-lg--letter-spacing: -0.015em;
+  --text-headline-lg--font-weight: 600;
+
+  --text-headline-lg-mobile: 20px;
+  --text-headline-lg-mobile--line-height: 28px;
+  --text-headline-lg-mobile--letter-spacing: -0.01em;
+  --text-headline-lg-mobile--font-weight: 600;
+
+  --text-headline-md: 18px;
+  --text-headline-md--line-height: 26px;
+  --text-headline-md--letter-spacing: -0.01em;
+  --text-headline-md--font-weight: 600;
+
+  --text-body-lg: 16px;
+  --text-body-lg--line-height: 24px;
+  --text-body-lg--font-weight: 400;
+
+  --text-body-md: 14px;
+  --text-body-md--line-height: 20px;
+  --text-body-md--font-weight: 400;
+
+  --text-body-sm: 12px;
+  --text-body-sm--line-height: 16px;
+  --text-body-sm--font-weight: 400;
+
+  --text-label-md: 12px;
+  --text-label-md--line-height: 16px;
+  --text-label-md--letter-spacing: 0.02em;
+  --text-label-md--font-weight: 500;
+
+  --text-label-sm: 11px;
+  --text-label-sm--line-height: 14px;
+  --text-label-sm--letter-spacing: 0.04em;
+  --text-label-sm--font-weight: 600;
+
+  --text-data-mono: 13px;
+  --text-data-mono--line-height: 18px;
+  --text-data-mono--font-weight: 500;
+
+  --text-data-mono-sm: 11px;
+  --text-data-mono-sm--line-height: 14px;
+  --text-data-mono-sm--font-weight: 400;
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    overscroll-behavior: none;
+  }
+}
+
+::-webkit-scrollbar {
+  display: none;
+}
