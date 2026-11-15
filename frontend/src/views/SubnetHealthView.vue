@@ -7,6 +7,7 @@ import { useToast } from '../composables/useToast'
 const { t, lang } = useI18n()
 const { showToast } = useToast()
 const refreshTick = inject('refreshTick')
+const selectedSubnet = inject('selectedSubnet', ref(''))
 
 const targetSubnet = ref('')
 const subnets = ref([])
@@ -52,8 +53,14 @@ function cellColor(cell) {
   return 'bg-surface-container-low border border-outline-variant/40'
 }
 
-onMounted(() => fetchHealth())
+onMounted(() => fetchHealth(selectedSubnet?.value || ''))
 watch(() => refreshTick?.value, () => fetchHealth(targetSubnet.value))
+watch(
+  () => selectedSubnet?.value,
+  (val) => {
+    if (val !== undefined) fetchHealth(val)
+  }
+)
 </script>
 
 <template>

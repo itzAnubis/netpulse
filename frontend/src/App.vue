@@ -38,9 +38,6 @@ async function loadHeaderSummary() {
     const configured = data.configured_cidrs || []
     const merged = Array.from(new Set([...dbSubnets, ...configured]))
     subnets.value = merged
-    if (!selectedSubnet.value && merged.length) {
-      selectedSubnet.value = merged[0]
-    }
   } catch (err) {
     showToast(err.message, 'error')
   }

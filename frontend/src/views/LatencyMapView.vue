@@ -3,10 +3,12 @@ import { ref, computed, onMounted, inject, watch } from 'vue'
 import { apiGet, apiPost } from '../api/client'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
+import { ipInCidr } from '../utils/network'
 
 const { t, lang } = useI18n()
 const { showToast } = useToast()
 const refreshTick = inject('refreshTick')
+const selectedSubnet = inject('selectedSubnet', ref(''))
 
 const loading = ref(true)
 const sweeping = ref(false)
@@ -34,11 +36,13 @@ const selectedNode = computed(
 )
 
 const visibleNodes = computed(() => {
-  if (showOffline.value) return nodes.value
-  const active = nodes.value.filter(
+  const subnet = selectedSubnet?.value || ''
+  const scoped = subnet ? nodes.value.filter((n) => ipInCidr(n.ip, subnet)) : nodes.value
+  if (showOffline.value) return scoped
+  const active = scoped.filter(
     (n) => n.rtt_median !== null || n.status === 'Online' || n.is_infra
   )
-  return active.length ? active : nodes.value
+  return active.length ? active : scoped
 })
 
 function isLabelVisible(node) {

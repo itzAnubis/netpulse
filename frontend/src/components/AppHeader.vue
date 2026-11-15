@@ -49,7 +49,7 @@ const emit = defineEmits(['update:selectedSubnet', 'rescan'])
           dir="ltr"
           class="bg-transparent font-data-mono text-data-mono text-on-surface focus:outline-none cursor-pointer"
         >
-          <option v-if="!subnets.length" value="">{{ t('All Configured Subnets') }}</option>
+          <option value="">{{ t('All Configured Subnets') }}</option>
           <option v-for="s in subnets" :key="s" :value="s">
             {{ s }}
           </option>

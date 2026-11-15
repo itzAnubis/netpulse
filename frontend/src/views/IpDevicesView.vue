@@ -3,10 +3,12 @@ import { ref, computed, onMounted, inject, watch } from 'vue'
 import { apiGet, apiPost } from '../api/client'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
+import { ipInCidr } from '../utils/network'
 
 const { t, lang } = useI18n()
 const { showToast } = useToast()
 const refreshTick = inject('refreshTick')
+const selectedSubnet = inject('selectedSubnet', ref(''))
 
 const loading = ref(true)
 const overview = ref(null)
@@ -60,7 +62,9 @@ const filterTabs = computed(() => [
 
 const filteredDevices = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
+  const subnet = selectedSubnet?.value || ''
   return devices.value.filter((d) => {
+    if (subnet && !ipInCidr(d.current_ip || d.ip_address, subnet)) return false
     if (activeFilter.value === 'online' && d.status !== 'Online') return false
     if (activeFilter.value === 'offline' && d.status === 'Online') return false
     if (activeFilter.value === 'high_ping' && (d.rtt_median === null || d.rtt_median <= 20)) {
