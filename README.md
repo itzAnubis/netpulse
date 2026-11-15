@@ -76,6 +76,13 @@ The app reads `.streamlit/config.toml` and listens on `0.0.0.0:8501`, so other
 devices on the LAN can open it. `run_server.vbs` launches the same command
 hidden, but hardcodes this repo path and Python location.
 
+### Interface language
+
+The dashboard opens in **Arabic** (right-to-left) and can be switched to
+English with the 🌐 button in the sidebar, or on the login / first-run screen.
+The choice is remembered in the local `settings` table (`ui_language`) and the
+switch works entirely offline. Report files and the audit log stay in English.
+
 ### First run
 
 Open the dashboard and create the local administrator account. There is no

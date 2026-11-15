@@ -4,6 +4,7 @@
 Windows-only Streamlit dashboard for LAN inventory, credentials, local service monitoring, and firewall-based client blocking.
 `app.py` is the entire UI; `scanner.py` = discovery/diagnostics; `db.py` = SQLite layer;
 `oui.py` = MAC vendor lookup; `exporter.py` = Word/Excel reports; `auth.py` = offline login;
+`i18n.py` = Arabic/English UI translation + RTL styling;
 `sessions.py` = local listeners/clients; `access_control.py` = Windows Firewall policies;
 `proximity.py` = latency-profile collection + distance matrix + grouping
 (agglomerative_clusters, auto group count) + topology graph
@@ -14,7 +15,7 @@ radial_layout sunburst, spring_layout Fruchterman–Reingold) for the Proximity 
 - `python -m streamlit run app.py` (reads `.streamlit/config.toml`: 0.0.0.0:8501, headless).
 - First run shows a local admin setup form; there is no default account. Manage users in **Reports & Maintenance → Local Users**.
 - `run_server.vbs` launches the same server hidden; it hardcodes `d:\projects\network` and `D:\python\Python314\python.exe`, so it breaks if the repo moves. It does not elevate. `run_server_admin.vbs` launches it elevated for firewall control.
-- Tests: `python -m pytest -q`. No lint/typecheck/CI.
+- Tests: `python -m pytest -q`. No lint/typecheck/CI. Label-based e2e assertions pin `st.session_state["lang"] = "en"` in `_open_app()`; `tests/test_i18n.py` covers the Arabic default and the toggle.
 - Dependencies are pinned in `requirements.txt` / `requirements-dev.txt`; all are already installed for the `python` on PATH.
 
 ## Auth / offline
@@ -42,7 +43,7 @@ radial_layout sunburst, spring_layout Fruchterman–Reingold) for the Proximity 
 - Schema creation and migrations live inline in `db.init_db()` (`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info`/`ALTER TABLE`). Add columns there; there is no migration tool.
 - Tables: `devices`, `device_ips`, `free_ips`, `oui_cache`, `oui_meta`, `users`, `login_attempts`, `service_clients`, `access_policies`, `events`, `settings`, `device_status_history`, `latency_samples`.
 - `devices` also carries `tags` (comma-separated) and `confirmed` (0/1) columns; both are added by the inline migration list. `tags` is editable in the Devices grid and used by bulk tag actions; `confirmed=0` + empty `custom_name` = "unrecognized device" (KPI + confirm flow + policy templates).
-- Settings live in the `settings` key/value table, seeded from `db.DEFAULT_SETTINGS` on init (`ping_count`, `prune_days`, `wol_port`, `notify_new_devices`, `auto_reconcile`). Read with `get_setting`/`get_setting_int`, write with `set_setting` from the Dashboard Settings expander in Maintenance.
+- Settings live in the `settings` key/value table, seeded from `db.DEFAULT_SETTINGS` on init (`ping_count`, `prune_days`, `wol_port`, `notify_new_devices`, `auto_reconcile`, `ui_language`). Read with `get_setting`/`get_setting_int`, write with `set_setting` from the Dashboard Settings expander in Maintenance.
 - `db.get_device_detail(mac)` returns the device row, `device_ips` history, and recent events for one MAC (case/format tolerant via `normalize_mac`).
 - Every scan runs `db.compute_scan_diff()` BEFORE `upsert_devices()`, logs each change as an event, stores the summary in `st.session_state["last_scan_diff"]`, and appends a per-device snapshot via `record_device_status_history()` (90-day retention). `get_status_history()` feeds the inspector's uptime strip.
 - `save_latency_samples()`/`get_latest_latency_snapshot()` back the Proximity Map; sweep results are stored so the map survives restarts.
@@ -61,6 +62,16 @@ radial_layout sunburst, spring_layout Fruchterman–Reingold) for the Proximity 
 - Blocking is IP-based (MAC is stored for identity) and only affects traffic to/from this PC. Existing TCP sessions may survive a block.
 - Safety: refuse loopback/unspecified/multicast, and the Services tab refuses to block the dashboard's own port (`server.port`).
 - Audit changes with `db.log_event()`.
+
+## Localization (Arabic/English)
+- `i18n.py` owns everything language-related: `AR` (English source text → Arabic), `tr(text, **kwargs)` with `{placeholder}` formatting, `get_language`/`set_language`, `language_button()`, `apply_direction()` (RTL CSS).
+- The UI opens in **Arabic** by default. Resolution order: `st.session_state["lang"]` → `settings.ui_language` → `"ar"`. The button persists the choice with `db.set_setting("ui_language", ...)`, so it survives restarts.
+- Translations are keyed by the exact English UI string, so an untranslated or brand-new string falls back to English instead of breaking. Add new keys to `i18n.AR`; the placeholder set in the Arabic value must match the English key (there is a test for it).
+- Outside a Streamlit script run (`get_script_run_ctx()` is `None`) `tr()` is inert and returns English, so pure-Python tests, `auth` messages, and CLI callers keep English text.
+- `i18n.init_language()` runs after `db.init_db()` and before `auth.require_login()`; `apply_direction()` injects the RTL stylesheet. `st.set_page_config` stays first and its page title is intentionally English.
+- Do **not** use `format_func=tr` for selectboxes whose value drives logic: Streamlit stores the raw option, but the widget state would then be a translated label, and `AppTest` plus a mid-session language switch both break. Use `i18n.choice_labels([...])` and map the label back to the stable value instead.
+- Everything visible goes through `tr(...)`, including f-strings (`tr("Host {ip} is ONLINE", ip=ip)`), column_config labels, dataframe column renames, and data values that are display-only (status, role, direction, exposure, state).
+- Left in English on purpose: audit/`log_event` messages, device JSON/RDP payloads, raw PowerShell error text, and the Word/Excel/CSV report contents.
 
 ## Gotchas
 - The previous duplicate `COMMON_ADMIN_PORTS` and `generate_excel_report` definitions were removed; keep one definition.

@@ -18,6 +18,7 @@ DEFAULT_SETTINGS = {
     "wol_port": "9",            # UDP port for Wake-on-LAN magic packets
     "notify_new_devices": "off",  # beep/toast when unknown devices appear
     "auto_reconcile": "off",    # reconcile firewall policies when an elevated session starts
+    "ui_language": "ar",        # dashboard language: "ar" (default) or "en"
 }
 
 
