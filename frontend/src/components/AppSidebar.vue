@@ -1,17 +1,29 @@
 <script setup>
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
+import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 
-const { t } = useI18n()
+const router = useRouter()
+const { user, logout } = useAuth()
+const { t, lang } = useI18n()
 
 const navItems = [
   { to: '/', icon: 'hub', labelKey: 'IP Devices & Topology' },
+  { to: '/groups', icon: 'devices', labelKey: 'PC Groups & Labs' },
   { to: '/latency', icon: 'radar', labelKey: 'Latency Map & Proximity' },
   { to: '/ports', icon: 'lan', labelKey: 'Port Scanner & Services' },
-  { to: '/health', icon: 'notifications_active', labelKey: 'Subnet Health & Alerts' },
+  { to: '/health', icon: 'health_and_safety', labelKey: 'Subnet Health & Alerts' },
+  { to: '/access', icon: 'security', labelKey: 'Access Control' },
+  { to: '/alerts', icon: 'notifications_active', labelKey: 'Alerts Center' },
+  { to: '/analytics', icon: 'monitoring', labelKey: 'Uptime & Analytics' },
   { to: '/manual', icon: 'menu_book', labelKey: 'User Manual' },
   { to: '/settings', icon: 'settings', labelKey: 'Settings' },
 ]
+
+async function handleLogout() {
+  await logout()
+  router.replace('/login')
+}
 </script>
 
 <template>
@@ -66,26 +78,36 @@ const navItems = [
             "
           >
             <span class="material-symbols-outlined text-[20px]">{{ item.icon }}</span>
-            <span class="font-body-md text-body-md">{{ t(item.labelKey) }}</span>
+            <span class="font-body-md text-body-md">{{ t(item.labelKey) === item.labelKey && lang === 'ar' ? (
+              item.to === '/access' ? 'التحكم بالوصول' :
+              item.to === '/alerts' ? 'مركز التنبيهات' :
+              item.to === '/analytics' ? 'التحليلات والاستقرار' : t(item.labelKey)
+            ) : t(item.labelKey) }}</span>
           </a>
         </RouterLink>
       </nav>
     </div>
 
-    <!-- Active NIC Footer Card -->
+    <!-- Signed-in User & Active NIC Footer Card -->
     <div
-      class="p-space-md bg-surface-container-low m-space-md rounded-xl shadow-[0_1px_4px_rgba(0,0,0,0.02)]"
+      class="p-space-md bg-surface-container-low m-space-md rounded-xl shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-3"
     >
       <div class="flex items-center justify-between">
         <div class="flex flex-col">
           <span class="font-label-sm text-label-sm text-on-surface-variant uppercase">
-            {{ t('Active NIC') }}
+            {{ user?.role || 'user' }}
           </span>
           <span class="font-data-mono-sm text-data-mono-sm text-on-surface" dir="ltr">
-            LAN · Localhost
+            {{ user?.username || 'LAN · Localhost' }}
           </span>
         </div>
-        <span class="material-symbols-outlined text-primary text-[20px]">wifi_tethering</span>
+        <button
+          @click="handleLogout"
+          :title="lang === 'ar' ? 'تسجيل الخروج' : 'Sign Out'"
+          class="p-1.5 rounded-lg bg-surface-container hover:bg-error/15 hover:text-error text-on-surface-variant transition-colors cursor-pointer"
+        >
+          <span class="material-symbols-outlined text-[18px]">logout</span>
+        </button>
       </div>
     </div>
   </aside>

@@ -10,6 +10,7 @@ const AR = {
   'Live': 'مباشر',
   'Active NIC': 'كرت الشبكة النشط',
   'IP Devices & Topology': 'الأجهزة والشبكة',
+  'PC Groups & Labs': 'مجموعات الأجهزة والمعامل',
   'Latency Map & Proximity': 'خريطة زمن الاستجابة',
   'Port Scanner & Services': 'فحص المنافذ والخدمات',
   'Subnet Health & Alerts': 'صحة الشبكة والتنبيهات',

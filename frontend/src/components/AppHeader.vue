@@ -1,6 +1,9 @@
 <script setup>
+import { ref, onMounted } from 'vue'
+import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 
+const { isAdmin } = useAuth()
 const { t, lang, toggleLang } = useI18n()
 
 defineProps({
@@ -28,9 +31,29 @@ defineProps({
     type: Boolean,
     default: false,
   },
+  unreadAlerts: {
+    type: Number,
+    default: 0,
+  },
+  liveHealth: {
+    type: Object,
+    default: () => ({ running: true, stale: false, jobs: {} }),
+  },
 })
 
-const emit = defineEmits(['update:selectedSubnet', 'rescan'])
+const emit = defineEmits(['update:selectedSubnet', 'rescan', 'open-search'])
+
+const denseMode = ref(localStorage.getItem('netpulse_density') === 'compact')
+
+function toggleDensity() {
+  denseMode.value = !denseMode.value
+  localStorage.setItem('netpulse_density', denseMode.value ? 'compact' : 'comfortable')
+  document.documentElement.dataset.density = denseMode.value ? 'compact' : 'comfortable'
+}
+
+onMounted(() => {
+  document.documentElement.dataset.density = denseMode.value ? 'compact' : 'comfortable'
+})
 </script>
 
 <template>
@@ -86,7 +109,50 @@ const emit = defineEmits(['update:selectedSubnet', 'rescan'])
 
     <!-- Right Action Buttons -->
     <div class="flex items-center gap-space-sm">
+      <!-- Live Monitor Heartbeat -->
+      <div
+        v-if="liveHealth"
+        class="hidden xl:flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-surface-container-lowest text-[11px]"
+        :title="liveHealth.jobs?.inventory_scan?.last_run || 'Monitor active'"
+      >
+        <span
+          class="w-2 h-2 rounded-full"
+          :class="liveHealth.stale ? 'bg-error' : 'bg-emerald-400'"
+        ></span>
+        <span class="text-on-surface-variant">
+          {{ liveHealth.stale ? (lang === 'ar' ? 'متوقف' : 'Stale') : (lang === 'ar' ? 'نشط' : 'Monitor OK') }}
+        </span>
+      </div>
+
+      <!-- Ctrl+K Search -->
       <button
+        type="button"
+        @click="emit('open-search')"
+        :title="lang === 'ar' ? 'بحث سريع (Ctrl+K)' : 'Quick Search (Ctrl+K)'"
+        class="flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container text-xs cursor-pointer"
+      >
+        <span class="material-symbols-outlined text-[16px]">search</span>
+        <kbd class="hidden sm:inline text-[10px] opacity-70">Ctrl+K</kbd>
+      </button>
+
+      <!-- Alerts Bell -->
+      <button
+        type="button"
+        @click="$router.push('/alerts')"
+        :title="lang === 'ar' ? 'التنبيهات' : 'Alerts'"
+        class="relative flex items-center justify-center w-8 h-8 rounded-lg bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container cursor-pointer"
+      >
+        <span class="material-symbols-outlined text-[18px]">notifications</span>
+        <span
+          v-if="unreadAlerts > 0"
+          class="absolute -top-1 -end-1 min-w-4 h-4 px-1 rounded-full bg-error text-on-error text-[10px] font-bold flex items-center justify-center"
+        >
+          {{ unreadAlerts > 99 ? '99+' : unreadAlerts }}
+        </span>
+      </button>
+
+      <button
+        v-if="isAdmin"
         type="button"
         @click="emit('rescan')"
         :disabled="isScanning"
@@ -99,6 +165,16 @@ const emit = defineEmits(['update:selectedSubnet', 'rescan'])
           sync
         </span>
         <span>{{ isScanning ? t('Scanning...') : t('Quick Scan / Rescan') }}</span>
+      </button>
+
+      <!-- Density Toggle -->
+      <button
+        type="button"
+        @click="toggleDensity"
+        :title="lang === 'ar' ? 'كثافة العرض' : 'Toggle Density'"
+        class="flex items-center justify-center w-8 h-8 rounded-lg bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container cursor-pointer"
+      >
+        <span class="material-symbols-outlined text-[18px]">{{ denseMode ? 'density_small' : 'density_medium' }}</span>
       </button>
 
       <!-- Language Toggle (AR / EN) -->

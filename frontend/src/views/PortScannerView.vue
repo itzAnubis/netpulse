@@ -1,9 +1,11 @@
 <script setup>
 import { ref, computed, onMounted, inject, watch } from 'vue'
 import { apiGet, apiPost } from '../api/client'
+import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
 
+const { isAdmin } = useAuth()
 const { t, lang } = useI18n()
 const { showToast } = useToast()
 const refreshTick = inject('refreshTick')
@@ -15,6 +17,7 @@ const selectedProfile = ref('admin')
 const portFilter = ref('')
 const isProbing = ref(false)
 const portResults = ref([])
+const portBaseline = ref(null)
 const localServices = ref([])
 
 const profiles = [
@@ -77,6 +80,7 @@ async function runProbe() {
       ports: prof.ports,
     })
     portResults.value = res.results || []
+    portBaseline.value = res.baseline || null
     const open = portResults.value.filter((p) => p.state === 'OPEN').length
     showToast(
       lang.value === 'ar'
@@ -108,6 +112,7 @@ watch(() => refreshTick?.value, loadInitial)
       </div>
 
       <button
+        v-if="isAdmin"
         type="button"
         @click="runProbe"
         :disabled="isProbing || !targetIp"
@@ -210,6 +215,22 @@ watch(() => refreshTick?.value, loadInitial)
             placeholder="Filter..."
             class="bg-surface-container-low text-on-surface placeholder:text-outline text-body-sm px-space-md py-space-xs rounded-lg focus:outline-none w-48"
           />
+        </div>
+
+        <div
+          v-if="portBaseline && portBaseline.audits_count >= 2"
+          class="mb-3 p-3 rounded-lg bg-surface-container-low border border-outline-variant/20 text-xs flex flex-wrap gap-4"
+        >
+          <span>
+            <strong>{{ lang === 'ar' ? 'خط الأساس:' : 'Baseline:' }}</strong>
+            {{ portBaseline.baseline_ports.join(', ') || 'None' }}
+          </span>
+          <span v-if="portBaseline.newly_open.length" class="text-error font-semibold">
+            {{ lang === 'ar' ? 'مفتوحة حديثاً:' : 'Newly Open:' }} {{ portBaseline.newly_open.join(', ') }}
+          </span>
+          <span v-if="portBaseline.now_closed.length" class="text-amber-400">
+            {{ lang === 'ar' ? 'مغلقة الآن:' : 'Now Closed:' }} {{ portBaseline.now_closed.join(', ') }}
+          </span>
         </div>
 
         <div class="overflow-x-auto">
