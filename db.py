@@ -3,10 +3,11 @@ import sqlite3
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import ipaddress
 import pandas as pd
 from config import BASE_DIR, DB_FILE
+from crypto import decrypt_secret, encrypt_secret, is_encrypted
 from oui import load_oui_csv, lookup_vendor
 from utils import normalize_mac
 
@@ -19,7 +20,32 @@ DEFAULT_SETTINGS = {
     "notify_new_devices": "off",  # beep/toast when unknown devices appear
     "auto_reconcile": "off",    # reconcile firewall policies when an elevated session starts
     "ui_language": "ar",        # dashboard language: "ar" (default) or "en"
+    "auto_scan_minutes": "0",   # 0 disables background inventory scan
+    "auto_latency_minutes": "0",
+    "auto_conflict_minutes": "1",
+    "auto_sessions_seconds": "30",
+    "quarantine_enabled": "off",
+    "quarantine_dry_run": "on",
+    "quarantine_vendor_allowlist": "",
+    "snmp_community": "",
 }
+
+
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_FILE, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000")
+    return conn
+
+
+def wal_checkpoint() -> None:
+    try:
+        conn = get_connection()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
 
 def init_db() -> None:
@@ -85,6 +111,12 @@ def init_db() -> None:
             ("notes", "TEXT DEFAULT ''"),
             ("tags", "TEXT DEFAULT ''"),
             ("confirmed", "INTEGER DEFAULT 0"),
+            ("owner", "TEXT DEFAULT ''"),
+            ("location", "TEXT DEFAULT ''"),
+            ("asset_tag", "TEXT DEFAULT ''"),
+            ("warranty_expiry", "TEXT DEFAULT ''"),
+            ("criticality", "TEXT DEFAULT 'normal'"),
+            ("password_changed_at", "TEXT DEFAULT ''"),
         ]:
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}")
@@ -145,6 +177,18 @@ def init_db() -> None:
             )
         """)
 
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                ip_address TEXT DEFAULT ''
+            )
+        """)
+
         # Aggregated history of clients seen talking to local listening services.
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS service_clients (
@@ -193,6 +237,58 @@ def init_db() -> None:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_events_mac ON events(mac_address)")
 
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_heartbeat (
+                job_name TEXT PRIMARY KEY,
+                last_run TEXT,
+                duration_ms REAL DEFAULT 0,
+                status TEXT DEFAULT 'ok',
+                message TEXT DEFAULT ''
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dedupe_key TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                mac_address TEXT DEFAULT '',
+                ip_address TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                acknowledged_by TEXT DEFAULT '',
+                acknowledged_at TEXT DEFAULT '',
+                snoozed_until TEXT DEFAULT ''
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_alerts_dedupe ON alerts(dedupe_key)")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS port_audits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip_address TEXT NOT NULL,
+                mac_address TEXT DEFAULT '',
+                ts TEXT NOT NULL,
+                open_ports_json TEXT NOT NULL
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_port_audits_ip ON port_audits(ip_address)")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_identity (
+                mac_address TEXT PRIMARY KEY,
+                presentation_name TEXT DEFAULT '',
+                device_type TEXT DEFAULT '',
+                services_json TEXT DEFAULT '[]',
+                source TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+        """)
+
         # Persistent dashboard settings (key/value strings).
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS settings (
@@ -202,6 +298,43 @@ def init_db() -> None:
         """)
         for key, value in DEFAULT_SETTINGS.items():
             cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, value))
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                color TEXT DEFAULT 'cyan',
+                default_browser TEXT DEFAULT 'chrome',
+                default_url_mode TEXT DEFAULT 'structured',
+                default_protocol TEXT DEFAULT 'http',
+                default_target_ip TEXT DEFAULT '',
+                default_target_port INTEGER,
+                default_path TEXT DEFAULT '',
+                default_custom_url TEXT DEFAULT '',
+                default_window_mode TEXT DEFAULT 'normal',
+                default_incognito INTEGER NOT NULL DEFAULT 0,
+                default_close_existing INTEGER NOT NULL DEFAULT 0,
+                default_boot_delay_sec INTEGER NOT NULL DEFAULT 10,
+                default_wake_timeout_sec INTEGER NOT NULL DEFAULT 120,
+                remote_user TEXT DEFAULT '',
+                remote_password TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_group_members (
+                group_id INTEGER NOT NULL,
+                mac_address TEXT NOT NULL,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (group_id, mac_address),
+                FOREIGN KEY (group_id) REFERENCES device_groups (id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_group_members_mac ON device_group_members(mac_address)"
+        )
 
     # Load the bundled IEEE OUI database once (no internet access).
     load_oui_csv()
@@ -217,6 +350,29 @@ def init_db() -> None:
         for mac in missing_vendor_macs:
             v = lookup_vendor(mac)
             cursor.execute("UPDATE devices SET vendor = ? WHERE mac_address = ?", (v, mac))
+
+        # Transparent DPAPI migration for any plaintext remote_password values
+        cursor.execute(
+            "SELECT mac_address, remote_password FROM devices "
+            "WHERE remote_password IS NOT NULL AND remote_password != ''"
+        )
+        for mac_row, pw_row in cursor.fetchall():
+            if pw_row and not is_encrypted(pw_row):
+                cursor.execute(
+                    "UPDATE devices SET remote_password = ? WHERE mac_address = ?",
+                    (encrypt_secret(pw_row), mac_row),
+                )
+
+        cursor.execute(
+            "SELECT id, remote_password FROM device_groups "
+            "WHERE remote_password IS NOT NULL AND remote_password != ''"
+        )
+        for gid_row, gpw_row in cursor.fetchall():
+            if gpw_row and not is_encrypted(gpw_row):
+                cursor.execute(
+                    "UPDATE device_groups SET remote_password = ? WHERE id = ?",
+                    (encrypt_secret(gpw_row), gid_row),
+                )
 
         conn.commit()
 
@@ -701,19 +857,41 @@ def update_device_credentials(
     tags: Optional[str] = None,
 ) -> None:
     clean_mac = normalize_mac(mac)
-    with sqlite3.connect(DB_FILE) as conn:
+    enc_password = encrypt_secret(remote_password) if remote_password else ""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        row = conn.execute(
+            "SELECT remote_password FROM devices WHERE mac_address = ?", (clean_mac,)
+        ).fetchone()
+        old_plain = decrypt_secret(row[0] or "") if row else ""
+        pw_changed = remote_password != old_plain and bool(remote_password)
+
         if tags is None:
-            conn.execute("""
-                UPDATE devices
-                SET custom_name = ?, remote_user = ?, remote_password = ?, notes = ?
-                WHERE mac_address = ?
-            """, (custom_name, remote_user, remote_password, notes, clean_mac))
+            if pw_changed:
+                conn.execute("""
+                    UPDATE devices
+                    SET custom_name = ?, remote_user = ?, remote_password = ?, notes = ?, password_changed_at = ?
+                    WHERE mac_address = ?
+                """, (custom_name, remote_user, enc_password, notes, now_str, clean_mac))
+            else:
+                conn.execute("""
+                    UPDATE devices
+                    SET custom_name = ?, remote_user = ?, remote_password = ?, notes = ?
+                    WHERE mac_address = ?
+                """, (custom_name, remote_user, enc_password, notes, clean_mac))
         else:
-            conn.execute("""
-                UPDATE devices
-                SET custom_name = ?, remote_user = ?, remote_password = ?, notes = ?, tags = ?
-                WHERE mac_address = ?
-            """, (custom_name, remote_user, remote_password, notes, tags, clean_mac))
+            if pw_changed:
+                conn.execute("""
+                    UPDATE devices
+                    SET custom_name = ?, remote_user = ?, remote_password = ?, notes = ?, tags = ?, password_changed_at = ?
+                    WHERE mac_address = ?
+                """, (custom_name, remote_user, enc_password, notes, tags, now_str, clean_mac))
+            else:
+                conn.execute("""
+                    UPDATE devices
+                    SET custom_name = ?, remote_user = ?, remote_password = ?, notes = ?, tags = ?
+                    WHERE mac_address = ?
+                """, (custom_name, remote_user, enc_password, notes, tags, clean_mac))
         conn.commit()
 
 
@@ -762,7 +940,10 @@ def get_device_detail(mac: str) -> Optional[Dict[str, object]]:
             """
             SELECT mac_address, hostname, vendor, custom_name, remote_user,
                    remote_password, notes, COALESCE(tags, ''), status,
-                   first_seen, last_seen, COALESCE(confirmed, 0)
+                   first_seen, last_seen, COALESCE(confirmed, 0),
+                   COALESCE(owner, ''), COALESCE(location, ''), COALESCE(asset_tag, ''),
+                   COALESCE(warranty_expiry, ''), COALESCE(criticality, 'normal'),
+                   COALESCE(password_changed_at, '')
             FROM devices WHERE mac_address = ?
             """,
             (clean_mac,),
@@ -772,9 +953,11 @@ def get_device_detail(mac: str) -> Optional[Dict[str, object]]:
         keys = (
             "mac_address", "hostname", "vendor", "custom_name", "remote_user",
             "remote_password", "notes", "tags", "status", "first_seen",
-            "last_seen", "confirmed",
+            "last_seen", "confirmed", "owner", "location", "asset_tag",
+            "warranty_expiry", "criticality", "password_changed_at",
         )
         device = dict(zip(keys, row))
+        device["remote_password"] = decrypt_secret(device.get("remote_password") or "")
 
         ip_history = pd.read_sql_query(
             "SELECT ip_address, last_seen FROM device_ips "
@@ -826,7 +1009,7 @@ def append_device_tags(mac_list: List[str], tags: str) -> int:
 
 
 def delete_devices(mac_list: List[str]) -> int:
-    """Deletes devices and cascades to remove their IP records."""
+    """Deletes devices and cascades to remove their IP and group membership records."""
     if not mac_list:
         return 0
     clean_macs = [normalize_mac(m) for m in mac_list]
@@ -834,6 +1017,7 @@ def delete_devices(mac_list: List[str]) -> int:
         cursor = conn.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
         placeholders = ",".join("?" for _ in clean_macs)
+        cursor.execute(f"DELETE FROM device_group_members WHERE mac_address IN ({placeholders})", clean_macs)
         cursor.execute(f"DELETE FROM device_ips WHERE mac_address IN ({placeholders})", clean_macs)
         cursor.execute(f"DELETE FROM devices WHERE mac_address IN ({placeholders})", clean_macs)
         deleted = cursor.rowcount
@@ -886,6 +1070,12 @@ def get_all_devices() -> pd.DataFrame:
                 d.remote_password,
                 d.notes,
                 d.tags,
+                COALESCE(d.owner, '') AS owner,
+                COALESCE(d.location, '') AS location,
+                COALESCE(d.asset_tag, '') AS asset_tag,
+                COALESCE(d.warranty_expiry, '') AS warranty_expiry,
+                COALESCE(d.criticality, 'normal') AS criticality,
+                COALESCE(d.password_changed_at, '') AS password_changed_at,
                 d.status,
                 d.first_seen,
                 d.last_seen
@@ -905,6 +1095,10 @@ def get_all_devices() -> pd.DataFrame:
         df = pd.read_sql_query(query, conn)
 
     if not df.empty:
+        if "remote_password" in df.columns:
+            df["remote_password"] = df["remote_password"].apply(
+                lambda x: decrypt_secret(x) if isinstance(x, str) and x else ""
+            )
         # Sort naturally by current IP when available
         try:
             df["_ip_int"] = df["current_ip"].apply(
@@ -1394,3 +1588,592 @@ def delete_access_policy(policy_id: int) -> None:
     with sqlite3.connect(DB_FILE, timeout=10) as conn:
         conn.execute("DELETE FROM access_policies WHERE id = ?", (int(policy_id),))
         conn.commit()
+
+
+# ----------------- ASSET LIFECYCLE / PRUNE PREVIEW / PORT BASELINE / IDENTITY / ANALYTICS -----------------
+
+
+def update_device_asset(
+    mac: str,
+    owner: str = "",
+    location: str = "",
+    asset_tag: str = "",
+    warranty_expiry: str = "",
+    criticality: str = "normal",
+) -> None:
+    clean_mac = normalize_mac(mac)
+    crit = criticality if criticality in ("low", "normal", "high", "critical") else "normal"
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        conn.execute(
+            """
+            UPDATE devices
+            SET owner = ?, location = ?, asset_tag = ?, warranty_expiry = ?, criticality = ?
+            WHERE mac_address = ?
+            """,
+            (owner.strip(), location.strip(), asset_tag.strip(), warranty_expiry.strip(), crit, clean_mac),
+        )
+        conn.commit()
+
+
+def count_prune_offline_devices(days: int = 30) -> int:
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM devices WHERE status = 'Offline' AND last_seen < ?",
+            (cutoff,),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def count_prune_events(days: int = 90) -> int:
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM events WHERE ts < ?", (cutoff,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def save_port_audit(ip_address: str, mac_address: str, open_ports: List[int]) -> None:
+    import json
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    clean_mac = normalize_mac(mac_address) if mac_address else ""
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        conn.execute(
+            "INSERT INTO port_audits (ip_address, mac_address, ts, open_ports_json) VALUES (?, ?, ?, ?)",
+            (ip_address.strip(), clean_mac, now_str, json.dumps(sorted(set(int(p) for p in open_ports)))),
+        )
+        conn.commit()
+
+
+def get_port_baseline(ip_address: str, open_ports: List[int]) -> Dict[str, object]:
+    import json
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        rows = conn.execute(
+            "SELECT open_ports_json FROM port_audits WHERE ip_address = ? ORDER BY id DESC LIMIT 30",
+            (ip_address.strip(),),
+        ).fetchall()
+    if len(rows) < 2:
+        return {"audits_count": len(rows), "baseline_ports": [], "newly_open": [], "now_closed": []}
+
+    counts: Dict[int, int] = {}
+    for (raw,) in rows:
+        try:
+            ports = json.loads(raw)
+        except Exception:
+            ports = []
+        for p in set(ports):
+            counts[int(p)] = counts.get(int(p), 0) + 1
+
+    threshold = 0.8 * len(rows)
+    baseline = sorted(p for p, c in counts.items() if c >= threshold)
+    current_set = set(int(p) for p in open_ports)
+    baseline_set = set(baseline)
+    return {
+        "audits_count": len(rows),
+        "baseline_ports": baseline,
+        "newly_open": sorted(current_set - baseline_set),
+        "now_closed": sorted(baseline_set - current_set),
+    }
+
+
+def upsert_device_identity(
+    mac_address: str,
+    presentation_name: str,
+    device_type: str,
+    services: List[str],
+    source: str,
+) -> None:
+    import json
+    clean_mac = normalize_mac(mac_address)
+    if not clean_mac:
+        return
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        conn.execute(
+            """
+            INSERT INTO device_identity (mac_address, presentation_name, device_type, services_json, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mac_address) DO UPDATE SET
+                presentation_name = CASE WHEN excluded.presentation_name != '' THEN excluded.presentation_name ELSE device_identity.presentation_name END,
+                device_type = CASE WHEN excluded.device_type != '' THEN excluded.device_type ELSE device_identity.device_type END,
+                services_json = excluded.services_json,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (clean_mac, presentation_name.strip(), device_type.strip(), json.dumps(sorted(set(services))), source, now_str),
+        )
+        conn.commit()
+
+
+def get_device_identities() -> Dict[str, Dict[str, object]]:
+    import json
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        rows = conn.execute(
+            "SELECT mac_address, presentation_name, device_type, services_json, source, updated_at FROM device_identity"
+        ).fetchall()
+    out: Dict[str, Dict[str, object]] = {}
+    for mac, pname, dtype, svc_raw, src, upd in rows:
+        try:
+            svcs = json.loads(svc_raw or "[]")
+        except Exception:
+            svcs = []
+        out[mac] = {
+            "presentation_name": pname,
+            "device_type": dtype,
+            "services": svcs,
+            "source": src,
+            "updated_at": upd,
+        }
+    return out
+
+
+def get_analytics_data() -> Dict[str, object]:
+    """Compute fleet heartbeat timeline, new vs returning, IP churn, flapping, and MTTConfirm."""
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        # 1. Fleet heartbeat timeline (last 48 snapshots)
+        hb_rows = conn.execute(
+            """
+            SELECT ts,
+                   SUM(CASE WHEN status = 'Online' THEN 1 ELSE 0 END) AS online_cnt,
+                   SUM(CASE WHEN status != 'Online' THEN 1 ELSE 0 END) AS offline_cnt
+            FROM device_status_history
+            GROUP BY ts
+            ORDER BY ts DESC
+            LIMIT 48
+            """
+        ).fetchall()
+        timeline = [
+            {"ts": r[0], "online": int(r[1] or 0), "offline": int(r[2] or 0)}
+            for r in reversed(hb_rows)
+        ]
+
+        # 2. New devices per day (last 14 days)
+        new_rows = conn.execute(
+            """
+            SELECT substr(first_seen, 1, 10) AS day, COUNT(*)
+            FROM devices
+            GROUP BY day
+            ORDER BY day DESC
+            LIMIT 14
+            """
+        ).fetchall()
+        daily_new = [{"day": r[0], "count": int(r[1])} for r in reversed(new_rows)]
+
+        # 3. IP churn per MAC (MACs with >1 IP seen)
+        churn_rows = conn.execute(
+            """
+            SELECT d.mac_address, COALESCE(NULLIF(d.custom_name,''), NULLIF(d.hostname,''), d.mac_address) AS name,
+                   COUNT(di.ip_address) AS ip_count,
+                   GROUP_CONCAT(di.ip_address, ', ') AS ips
+            FROM devices d
+            JOIN device_ips di ON di.mac_address = d.mac_address
+            GROUP BY d.mac_address
+            HAVING ip_count > 1
+            ORDER BY ip_count DESC
+            LIMIT 20
+            """
+        ).fetchall()
+        ip_churn = [
+            {"mac_address": r[0], "name": r[1], "ip_count": int(r[2]), "ips": r[3]}
+            for r in churn_rows
+        ]
+
+        # 4. Flapping detector (>= 3 offline transitions in last 24h)
+        cutoff_24h = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        hist_rows = conn.execute(
+            """
+            SELECT mac_address, ts, status
+            FROM device_status_history
+            WHERE ts >= ?
+            ORDER BY mac_address, ts ASC
+            """,
+            (cutoff_24h,),
+        ).fetchall()
+
+        transitions: Dict[str, int] = {}
+        prev_status: Dict[str, str] = {}
+        for mac, _ts, st in hist_rows:
+            if mac in prev_status and prev_status[mac] == "Online" and st != "Online":
+                transitions[mac] = transitions.get(mac, 0) + 1
+            prev_status[mac] = st
+
+        flapping = [
+            {"mac_address": mac, "offline_transitions": cnt}
+            for mac, cnt in sorted(transitions.items(), key=lambda x: -x[1])
+            if cnt >= 3
+        ]
+
+        # 5. Confirmed ratio
+        conf_row = conn.execute(
+            "SELECT COUNT(*), SUM(CASE WHEN COALESCE(confirmed,0) = 1 OR custom_name != '' THEN 1 ELSE 0 END) FROM devices"
+        ).fetchone()
+        total_devs = int(conf_row[0] or 0) if conf_row else 0
+        confirmed_devs = int(conf_row[1] or 0) if conf_row else 0
+
+    return {
+        "timeline": timeline,
+        "daily_new": daily_new,
+        "ip_churn": ip_churn,
+        "flapping": flapping,
+        "total_devices": total_devs,
+        "confirmed_devices": confirmed_devs,
+    }
+
+
+# ----------------- PC GROUPS -----------------
+
+
+_GROUP_COLORS = {"cyan", "blue", "emerald", "amber", "rose", "violet"}
+_GROUP_BROWSERS = {"chrome", "edge", "ie"}
+_GROUP_URL_MODES = {"structured", "custom"}
+_GROUP_PROTOCOLS = {"http", "https"}
+_GROUP_WINDOW_MODES = {"normal", "kiosk", "fullscreen", "app"}
+
+
+def _clean_mac_list(macs: Optional[List[str]]) -> List[str]:
+    if not macs:
+        return []
+    seen: Set[str] = set()
+    cleaned: List[str] = []
+    for raw in macs:
+        norm = normalize_mac(str(raw or ""))
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _normalize_group_settings(
+    *,
+    color: str = "cyan",
+    default_browser: str = "chrome",
+    default_url_mode: str = "structured",
+    default_protocol: str = "http",
+    default_target_port: Optional[int] = None,
+    default_window_mode: str = "normal",
+    default_boot_delay_sec: int = 10,
+    default_wake_timeout_sec: int = 120,
+) -> Dict[str, Any]:
+    clean_color = str(color or "cyan").strip().lower()
+    if clean_color not in _GROUP_COLORS:
+        clean_color = "cyan"
+
+    clean_browser = str(default_browser or "chrome").strip().lower()
+    if clean_browser not in _GROUP_BROWSERS:
+        clean_browser = "chrome"
+
+    clean_url_mode = str(default_url_mode or "structured").strip().lower()
+    if clean_url_mode not in _GROUP_URL_MODES:
+        clean_url_mode = "structured"
+
+    clean_proto = str(default_protocol or "http").strip().lower()
+    if clean_proto not in _GROUP_PROTOCOLS:
+        clean_proto = "http"
+
+    clean_port: Optional[int] = None
+    if default_target_port is not None and str(default_target_port).strip() != "":
+        port_val = int(default_target_port)
+        if 1 <= port_val <= 65535:
+            clean_port = port_val
+
+    clean_win = str(default_window_mode or "normal").strip().lower()
+    if clean_win not in _GROUP_WINDOW_MODES:
+        clean_win = "normal"
+
+    boot_delay = max(0, min(int(default_boot_delay_sec if default_boot_delay_sec is not None else 10), 120))
+    wake_timeout = max(10, min(int(default_wake_timeout_sec if default_wake_timeout_sec is not None else 120), 600))
+
+    return {
+        "color": clean_color,
+        "default_browser": clean_browser,
+        "default_url_mode": clean_url_mode,
+        "default_protocol": clean_proto,
+        "default_target_port": clean_port,
+        "default_window_mode": clean_win,
+        "default_boot_delay_sec": boot_delay,
+        "default_wake_timeout_sec": wake_timeout,
+    }
+
+
+def create_device_group(
+    name: str,
+    description: str = "",
+    color: str = "cyan",
+    default_browser: str = "chrome",
+    default_url_mode: str = "structured",
+    default_protocol: str = "http",
+    default_target_ip: str = "",
+    default_target_port: Optional[int] = None,
+    default_path: str = "",
+    default_custom_url: str = "",
+    default_window_mode: str = "normal",
+    default_incognito: bool = False,
+    default_close_existing: bool = False,
+    default_boot_delay_sec: int = 10,
+    default_wake_timeout_sec: int = 120,
+    remote_user: str = "",
+    remote_password: str = "",
+    macs: Optional[List[str]] = None,
+) -> int:
+    """Creates a PC group with DPAPI-encrypted shared fallback credentials and members."""
+    norm = _normalize_group_settings(
+        color=color,
+        default_browser=default_browser,
+        default_url_mode=default_url_mode,
+        default_protocol=default_protocol,
+        default_target_port=default_target_port,
+        default_window_mode=default_window_mode,
+        default_boot_delay_sec=default_boot_delay_sec,
+        default_wake_timeout_sec=default_wake_timeout_sec,
+    )
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    enc_pw = encrypt_secret(remote_password) if remote_password else ""
+    clean_macs = _clean_mac_list(macs)
+
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO device_groups (
+                name, description, color,
+                default_browser, default_url_mode, default_protocol,
+                default_target_ip, default_target_port, default_path, default_custom_url,
+                default_window_mode, default_incognito, default_close_existing,
+                default_boot_delay_sec, default_wake_timeout_sec,
+                remote_user, remote_password, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                name.strip(),
+                (description or "").strip(),
+                norm["color"],
+                norm["default_browser"],
+                norm["default_url_mode"],
+                norm["default_protocol"],
+                (default_target_ip or "").strip(),
+                norm["default_target_port"],
+                (default_path or "").strip(),
+                (default_custom_url or "").strip(),
+                norm["default_window_mode"],
+                1 if default_incognito else 0,
+                1 if default_close_existing else 0,
+                norm["default_boot_delay_sec"],
+                norm["default_wake_timeout_sec"],
+                (remote_user or "").strip(),
+                enc_pw,
+                now_str,
+                now_str,
+            ),
+        )
+        group_id = int(cursor.lastrowid)
+        if clean_macs:
+            cursor.executemany(
+                "INSERT OR IGNORE INTO device_group_members (group_id, mac_address, added_at) VALUES (?, ?, ?)",
+                [(group_id, mac, now_str) for mac in clean_macs],
+            )
+        conn.commit()
+        return group_id
+
+
+def update_device_group(
+    group_id: int,
+    *,
+    name: str,
+    description: str = "",
+    color: str = "cyan",
+    default_browser: str = "chrome",
+    default_url_mode: str = "structured",
+    default_protocol: str = "http",
+    default_target_ip: str = "",
+    default_target_port: Optional[int] = None,
+    default_path: str = "",
+    default_custom_url: str = "",
+    default_window_mode: str = "normal",
+    default_incognito: bool = False,
+    default_close_existing: bool = False,
+    default_boot_delay_sec: int = 10,
+    default_wake_timeout_sec: int = 120,
+    remote_user: str = "",
+    remote_password: Optional[str] = None,
+    macs: Optional[List[str]] = None,
+) -> bool:
+    """Updates an existing PC group. Preserves encrypted password when remote_password is None."""
+    norm = _normalize_group_settings(
+        color=color,
+        default_browser=default_browser,
+        default_url_mode=default_url_mode,
+        default_protocol=default_protocol,
+        default_target_port=default_target_port,
+        default_window_mode=default_window_mode,
+        default_boot_delay_sec=default_boot_delay_sec,
+        default_wake_timeout_sec=default_wake_timeout_sec,
+    )
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        cursor = conn.cursor()
+        row = cursor.execute(
+            "SELECT remote_password FROM device_groups WHERE id = ?", (int(group_id),)
+        ).fetchone()
+        if row is None:
+            return False
+
+        if remote_password is None:
+            enc_pw = row[0] or ""
+        elif remote_password == "":
+            enc_pw = ""
+        else:
+            enc_pw = encrypt_secret(remote_password)
+
+        cursor.execute(
+            """
+            UPDATE device_groups SET
+                name = ?, description = ?, color = ?,
+                default_browser = ?, default_url_mode = ?, default_protocol = ?,
+                default_target_ip = ?, default_target_port = ?, default_path = ?, default_custom_url = ?,
+                default_window_mode = ?, default_incognito = ?, default_close_existing = ?,
+                default_boot_delay_sec = ?, default_wake_timeout_sec = ?,
+                remote_user = ?, remote_password = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                name.strip(),
+                (description or "").strip(),
+                norm["color"],
+                norm["default_browser"],
+                norm["default_url_mode"],
+                norm["default_protocol"],
+                (default_target_ip or "").strip(),
+                norm["default_target_port"],
+                (default_path or "").strip(),
+                (default_custom_url or "").strip(),
+                norm["default_window_mode"],
+                1 if default_incognito else 0,
+                1 if default_close_existing else 0,
+                norm["default_boot_delay_sec"],
+                norm["default_wake_timeout_sec"],
+                (remote_user or "").strip(),
+                enc_pw,
+                now_str,
+                int(group_id),
+            ),
+        )
+
+        if macs is not None:
+            clean_macs = _clean_mac_list(macs)
+            cursor.execute("DELETE FROM device_group_members WHERE group_id = ?", (int(group_id),))
+            if clean_macs:
+                cursor.executemany(
+                    "INSERT OR IGNORE INTO device_group_members (group_id, mac_address, added_at) VALUES (?, ?, ?)",
+                    [(int(group_id), mac, now_str) for mac in clean_macs],
+                )
+        conn.commit()
+        return True
+
+
+def delete_device_group(group_id: int) -> bool:
+    """Deletes a PC group and its memberships."""
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.execute("DELETE FROM device_group_members WHERE group_id = ?", (int(group_id),))
+        cursor.execute("DELETE FROM device_groups WHERE id = ?", (int(group_id),))
+        deleted = cursor.rowcount
+        conn.commit()
+        return deleted > 0
+
+
+def list_device_groups(include_secrets: bool = False) -> List[Dict[str, Any]]:
+    """Lists all PC groups along with member device metadata and live status."""
+    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        group_rows = conn.execute(
+            "SELECT * FROM device_groups ORDER BY LOWER(name) ASC, id ASC"
+        ).fetchall()
+        member_rows = conn.execute(
+            """
+            SELECT m.group_id, m.mac_address, m.added_at,
+                   COALESCE(latest_ip.ip_address, '') AS current_ip,
+                   COALESCE(d.hostname, '') AS hostname,
+                   COALESCE(d.custom_name, '') AS custom_name,
+                   COALESCE(d.vendor, '') AS vendor,
+                   COALESCE(d.status, 'Offline') AS status,
+                   COALESCE(d.remote_user, '') AS remote_user,
+                   COALESCE(d.remote_password, '') AS remote_password
+            FROM device_group_members m
+            LEFT JOIN devices d ON d.mac_address = m.mac_address
+            LEFT JOIN (
+                SELECT mac_address, ip_address
+                FROM device_ips
+                WHERE (mac_address, last_seen) IN (
+                    SELECT mac_address, MAX(last_seen) FROM device_ips GROUP BY mac_address
+                )
+                GROUP BY mac_address
+            ) latest_ip ON m.mac_address = latest_ip.mac_address
+            ORDER BY COALESCE(NULLIF(d.custom_name, ''), d.hostname, m.mac_address) ASC
+            """
+        ).fetchall()
+
+    members_by_group: Dict[int, List[Dict[str, Any]]] = {}
+    for mr in member_rows:
+        gid = int(mr["group_id"])
+        dev_user = str(mr["remote_user"] or "")
+        dev_pw_raw = str(mr["remote_password"] or "")
+        member_obj: Dict[str, Any] = {
+            "mac_address": str(mr["mac_address"]),
+            "current_ip": str(mr["current_ip"] or ""),
+            "hostname": str(mr["hostname"] or ""),
+            "custom_name": str(mr["custom_name"] or ""),
+            "vendor": str(mr["vendor"] or ""),
+            "status": str(mr["status"] or "Offline"),
+            "has_device_credentials": bool(dev_user.strip() or dev_pw_raw.strip()),
+            "remote_user": dev_user,
+        }
+        if include_secrets:
+            member_obj["remote_password"] = decrypt_secret(dev_pw_raw) if dev_pw_raw else ""
+        members_by_group.setdefault(gid, []).append(member_obj)
+
+    groups: List[Dict[str, Any]] = []
+    for gr in group_rows:
+        gid = int(gr["id"])
+        members = members_by_group.get(gid, [])
+        grp_user = str(gr["remote_user"] or "")
+        grp_pw_raw = str(gr["remote_password"] or "")
+        online_count = sum(1 for m in members if m["status"] == "Online")
+        grp_obj: Dict[str, Any] = {
+            "id": gid,
+            "name": str(gr["name"]),
+            "description": str(gr["description"] or ""),
+            "color": str(gr["color"] or "cyan"),
+            "default_browser": str(gr["default_browser"] or "chrome"),
+            "default_url_mode": str(gr["default_url_mode"] or "structured"),
+            "default_protocol": str(gr["default_protocol"] or "http"),
+            "default_target_ip": str(gr["default_target_ip"] or ""),
+            "default_target_port": int(gr["default_target_port"]) if gr["default_target_port"] is not None else None,
+            "default_path": str(gr["default_path"] or ""),
+            "default_custom_url": str(gr["default_custom_url"] or ""),
+            "default_window_mode": str(gr["default_window_mode"] or "normal"),
+            "default_incognito": bool(gr["default_incognito"]),
+            "default_close_existing": bool(gr["default_close_existing"]),
+            "default_boot_delay_sec": int(gr["default_boot_delay_sec"] if gr["default_boot_delay_sec"] is not None else 10),
+            "default_wake_timeout_sec": int(gr["default_wake_timeout_sec"] if gr["default_wake_timeout_sec"] is not None else 120),
+            "remote_user": grp_user,
+            "has_credentials": bool(grp_user.strip() or grp_pw_raw.strip()),
+            "created_at": str(gr["created_at"]),
+            "updated_at": str(gr["updated_at"]),
+            "members": members,
+            "member_macs": [m["mac_address"] for m in members],
+            "online_count": online_count,
+            "total_count": len(members),
+        }
+        if include_secrets:
+            grp_obj["remote_password"] = decrypt_secret(grp_pw_raw) if grp_pw_raw else ""
+        groups.append(grp_obj)
+    return groups
+
+
+def get_device_group(group_id: int, include_secrets: bool = False) -> Optional[Dict[str, Any]]:
+    """Returns a single PC group by id, or None if not found."""
+    for g in list_device_groups(include_secrets=include_secrets):
+        if g["id"] == int(group_id):
+            return g
+    return None

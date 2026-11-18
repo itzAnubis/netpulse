@@ -1,37 +1,82 @@
 import asyncio
+import csv
+import io
 import ipaddress
+import json
+import logging
 import math
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+import pandas as pd
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import access_control
+import alerts
+import auth
 import config
 import db
+import discovery
+import exporter
+import monitor
 import proximity
+import quarantine
+import remote_actions
 import scanner
 import sessions
 from utils import normalize_mac
 
-app = FastAPI(title="NetPulse IP API", version="1.0.0")
+
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+
+logger = logging.getLogger("netpulse")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(_JsonFormatter())
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    monitor.start()
+    try:
+        yield
+    finally:
+        monitor.stop()
+        db.wal_checkpoint()
+
+
+app = FastAPI(title="NetPulse IP API", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    db.init_db()
 
 
 def _df_records(df) -> List[Dict[str, Any]]:
@@ -75,6 +120,26 @@ class SettingsUpdateRequest(BaseModel):
     auto_reconcile: Optional[str] = None
     default_cidrs: Optional[str] = None
     ui_language: Optional[str] = None
+    auto_scan_minutes: Optional[int] = None
+    auto_latency_minutes: Optional[int] = None
+    auto_conflict_minutes: Optional[int] = None
+    auto_sessions_seconds: Optional[int] = None
+    quarantine_enabled: Optional[str] = None
+    quarantine_dry_run: Optional[str] = None
+    quarantine_vendor_allowlist: Optional[str] = None
+    snmp_community: Optional[str] = None
+
+
+class AssetUpdateRequest(BaseModel):
+    owner: str = ""
+    location: str = ""
+    asset_tag: str = ""
+    warranty_expiry: str = ""
+    criticality: str = "normal"
+
+
+class SnoozeRequest(BaseModel):
+    minutes: int = 60
 
 
 class CredentialsUpdateRequest(BaseModel):
@@ -85,8 +150,238 @@ class CredentialsUpdateRequest(BaseModel):
     tags: Optional[str] = None
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class SetupAdminRequest(BaseModel):
+    username: str
+    password: str
+
+
+class UserCreateRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "viewer"
+
+
+class UserRoleRequest(BaseModel):
+    role: str
+
+
+class UserDisabledRequest(BaseModel):
+    disabled: bool
+
+
+class UserPasswordRequest(BaseModel):
+    password: str
+
+
+class PolicyCreateRequest(BaseModel):
+    mac_address: str = ""
+    ip_address: str
+    port: Optional[int] = None
+    direction: str = "inbound"
+    note: str = ""
+    apply_now: bool = True
+
+
+class PolicyToggleRequest(BaseModel):
+    enabled: bool
+
+
+class RestoreRequest(BaseModel):
+    filename: str
+    confirm: bool = False
+
+
+class PruneRequest(BaseModel):
+    target: str  # "events" or "offline_devices"
+    days: int = 30
+    confirm: bool = False
+
+
+class BulkTagRequest(BaseModel):
+    macs: List[str]
+    tags: str
+
+
+class BulkDeleteRequest(BaseModel):
+    macs: List[str]
+
+
+class GroupUpsertRequest(BaseModel):
+    name: str
+    description: str = ""
+    color: str = "cyan"
+    default_browser: str = "chrome"
+    default_url_mode: str = "structured"
+    default_protocol: str = "http"
+    default_target_ip: str = ""
+    default_target_port: Optional[int] = None
+    default_path: str = ""
+    default_custom_url: str = ""
+    default_window_mode: str = "normal"
+    default_incognito: bool = False
+    default_close_existing: bool = False
+    default_boot_delay_sec: int = 10
+    default_wake_timeout_sec: int = 120
+    remote_user: str = ""
+    remote_password: Optional[str] = None
+    macs: List[str] = []
+
+
+class GroupLaunchRequest(BaseModel):
+    browser: Optional[str] = None
+    url_mode: Optional[str] = None
+    protocol: Optional[str] = None
+    target_ip: Optional[str] = None
+    target_port: Optional[int] = None
+    path: Optional[str] = None
+    custom_url: Optional[str] = None
+    window_mode: Optional[str] = None
+    incognito: Optional[bool] = None
+    close_existing: Optional[bool] = None
+    boot_delay_sec: Optional[int] = None
+    wake_timeout_sec: Optional[int] = None
+    macs: Optional[List[str]] = None
+
+
+class GroupWolRequest(BaseModel):
+    macs: Optional[List[str]] = None
+
+
+class DeviceLaunchRequest(BaseModel):
+    browser: str = "chrome"
+    url_mode: str = "structured"
+    protocol: str = "http"
+    target_ip: str = ""
+    target_port: Optional[int] = None
+    path: str = ""
+    custom_url: str = ""
+    window_mode: str = "normal"
+    incognito: bool = False
+    close_existing: bool = False
+    group_id: Optional[int] = None
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="strict",
+        secure=False,
+        max_age=config.AUTH_SESSION_MAX_HOURS * 3600,
+        path="/",
+    )
+
+
+@app.get("/api/auth/status")
+def get_auth_status() -> Dict[str, Any]:
+    return {"needs_setup": not auth.has_any_users()}
+
+
+@app.post("/api/auth/setup")
+def setup_initial_admin(req: SetupAdminRequest, request: Request, response: Response) -> Dict[str, Any]:
+    if auth.has_any_users():
+        raise HTTPException(status_code=403, detail="Initial admin setup is already complete")
+    ok, res = auth.create_user(req.username, req.password, role="admin")
+    if not ok:
+        raise HTTPException(status_code=400, detail=res)
+    client_ip = request.client.host if request.client else ""
+    token = auth.create_session(res, "admin", ip_address=client_ip)
+    _set_session_cookie(response, token)
+    db.log_event("INFO", "auth", f"Initial admin user '{res}' created", ip_address=client_ip)
+    return {"username": res, "role": "admin"}
+
+
+@app.post("/api/auth/login")
+def login(req: LoginRequest, request: Request, response: Response) -> Dict[str, Any]:
+    client_ip = request.client.host if request.client else ""
+    if not auth.check_ip_throttle(client_ip):
+        raise HTTPException(status_code=429, detail="Too many login attempts from this IP. Try again later.")
+    user, err = auth.authenticate_user(req.username, req.password)
+    if not user:
+        db.log_event("WARNING", "auth", f"Failed login for '{req.username.strip().lower()}': {err}", ip_address=client_ip)
+        raise HTTPException(status_code=401, detail=err)
+    token = auth.create_session(user["username"], user["role"], ip_address=client_ip)
+    _set_session_cookie(response, token)
+    db.log_event("INFO", "auth", f"User '{user['username']}' signed in", ip_address=client_ip)
+    return user
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response) -> Dict[str, Any]:
+    token = request.cookies.get(auth.SESSION_COOKIE_NAME, "")
+    if token:
+        auth.delete_session(token)
+    response.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def get_me(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, str]:
+    return user
+
+
+@app.get("/api/users")
+def list_users(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    return {"users": auth.list_users()}
+
+
+@app.post("/api/users")
+def create_user_endpoint(req: UserCreateRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    ok, res = auth.create_user(req.username, req.password, role=req.role)
+    if not ok:
+        raise HTTPException(status_code=400, detail=res)
+    db.log_event("INFO", "auth", f"Admin '{user['username']}' created user '{res}' ({req.role})")
+    return {"ok": True, "username": res}
+
+
+@app.post("/api/users/{username}/role")
+def update_user_role(username: str, req: UserRoleRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if username.strip().lower() == user["username"] and req.role != "admin":
+        raise HTTPException(status_code=400, detail="Cannot demote your own active admin account")
+    ok, err = auth.set_user_role(username, req.role)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+    db.log_event("INFO", "auth", f"Admin '{user['username']}' set role of '{username}' to {req.role}")
+    return {"ok": True}
+
+
+@app.post("/api/users/{username}/disabled")
+def update_user_disabled(username: str, req: UserDisabledRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if username.strip().lower() == user["username"] and req.disabled:
+        raise HTTPException(status_code=400, detail="Cannot disable your own active account")
+    if not auth.set_user_disabled(username, req.disabled):
+        raise HTTPException(status_code=404, detail="User not found")
+    db.log_event("INFO", "auth", f"Admin '{user['username']}' {'disabled' if req.disabled else 'enabled'} '{username}'")
+    return {"ok": True}
+
+
+@app.post("/api/users/{username}/password")
+def reset_password(username: str, req: UserPasswordRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    ok, err = auth.reset_user_password(username, req.password)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+    db.log_event("INFO", "auth", f"Admin '{user['username']}' reset password for '{username}'")
+    return {"ok": True}
+
+
+@app.delete("/api/users/{username}")
+def delete_user_endpoint(username: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if username.strip().lower() == user["username"]:
+        raise HTTPException(status_code=400, detail="Cannot delete your own active account")
+    if not auth.delete_user(username):
+        raise HTTPException(status_code=404, detail="User not found")
+    db.log_event("INFO", "auth", f"Admin '{user['username']}' deleted user '{username}'")
+    return {"ok": True}
+
+
 @app.get("/api/overview")
-def get_overview() -> Dict[str, Any]:
+def get_overview(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
     summary = db.get_inventory_summary()
     subnets = _df_records(db.get_subnet_utilization())
     devices = _df_records(db.get_all_devices())
@@ -127,11 +422,16 @@ def get_overview() -> Dict[str, Any]:
         if r.get("rtt_median") is not None and float(r["rtt_median"]) > 20.0
     ]
 
+    unconfirmed_df = db.get_unconfirmed_devices()
+    unconfirmed_list = _df_records(unconfirmed_df)
+
     return {
         "summary": summary,
         "subnets": subnets,
         "configured_cidrs": _get_configured_cidrs(),
         "top_vendors": top_vendors,
+        "unconfirmed_count": len(unconfirmed_list),
+        "unconfirmed_devices": unconfirmed_list[:20],
         "latency_stats": {
             "avg_ms": avg_rtt,
             "min_ms": min_rtt,
@@ -143,10 +443,11 @@ def get_overview() -> Dict[str, Any]:
 
 
 @app.get("/api/devices")
-def get_devices() -> Dict[str, Any]:
+def get_devices(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
     devices = _df_records(db.get_all_devices())
     latency_rows = _df_records(db.get_latest_latency_snapshot())
     lat_by_mac = {normalize_mac(str(r.get("mac_address", ""))): r for r in latency_rows}
+    identities = db.get_device_identities()
     unconfirmed_macs = {
         normalize_mac(str(r.get("mac_address", "")))
         for r in _df_records(db.get_unconfirmed_devices())
@@ -171,13 +472,18 @@ def get_devices() -> Dict[str, Any]:
             round(float(lat["jitter"]), 2) if lat.get("jitter") is not None else None
         )
         d_clean["hops"] = int(lat["hops"]) if lat.get("hops") is not None else None
+        ident = identities.get(mac, {})
+        d_clean["presentation_name"] = ident.get("presentation_name", "")
+        d_clean["device_type"] = ident.get("device_type", "")
+        d_clean["identity_services"] = ident.get("services", [])
+        d_clean["identity_source"] = ident.get("source", "")
         result.append(d_clean)
 
     return {"devices": result, "count": len(result)}
 
 
 @app.get("/api/devices/{mac}")
-def get_device_detail(mac: str) -> Dict[str, Any]:
+def get_device_detail(mac: str, user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
     detail = db.get_device_detail(mac)
     if not detail:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -193,7 +499,7 @@ def get_device_detail(mac: str) -> Dict[str, Any]:
 
 
 @app.post("/api/scan")
-async def run_scan(req: ScanRequest = ScanRequest()) -> Dict[str, Any]:
+async def run_scan(req: ScanRequest = ScanRequest(), user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     cidrs = req.cidrs if req.cidrs else _get_configured_cidrs()
     valid_nets, invalid = scanner.parse_and_validate_subnets(cidrs)
     if not valid_nets:
@@ -202,13 +508,18 @@ async def run_scan(req: ScanRequest = ScanRequest()) -> Dict[str, Any]:
             detail=f"No valid subnets to scan. Invalid entries: {invalid}",
         )
 
-    valid_strs = [str(n) for n in valid_nets]
-    active_records, free_records, all_hosts = await scanner.scan_multiple_subnets(valid_strs)
+    if not monitor.scan_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A network scan is already in progress")
+    try:
+        valid_strs = [str(n) for n in valid_nets]
+        active_records, free_records, all_hosts = await scanner.scan_multiple_subnets(valid_strs)
 
-    diff = db.compute_scan_diff(active_records, set(all_hosts))
-    db.upsert_devices(active_records, set(all_hosts))
-    db.save_free_ips(free_records, valid_strs)
-    db.record_device_status_history()
+        diff = db.compute_scan_diff(active_records, set(all_hosts))
+        db.upsert_devices(active_records, set(all_hosts))
+        db.save_free_ips(free_records, valid_strs)
+        db.record_device_status_history()
+    finally:
+        monitor.scan_lock.release()
 
     for mac, ip in diff.get("new_devices", []):
         db.log_event("INFO", "device_new", f"New device {ip}", mac_address=mac, ip_address=ip)
@@ -227,17 +538,32 @@ async def run_scan(req: ScanRequest = ScanRequest()) -> Dict[str, Any]:
         f"Scanned {', '.join(valid_strs)}: {len(active_records)} online, {len(free_records)} free",
     )
 
+    alerts_raised = alerts.evaluate_scan_alerts(diff)
+    quarantine_actions = quarantine.evaluate_new_devices(diff.get("new_devices", []))
+
+    notify_triggered = False
+    if diff.get("new_devices") and db.get_setting("notify_new_devices", "off") == "on":
+        notify_triggered = True
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            pass
+
     return {
         "scanned_subnets": valid_strs,
         "invalid_subnets": invalid,
         "online_count": len(active_records),
         "free_count": len(free_records),
         "diff": diff,
+        "notify": notify_triggered,
+        "alerts_raised": alerts_raised,
+        "quarantine_actions": quarantine_actions,
     }
 
 
 @app.post("/api/devices/{mac}/ping")
-def ping_device(mac: str, req: PingRequest = PingRequest()) -> Dict[str, Any]:
+def ping_device(mac: str, req: PingRequest = PingRequest(), user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     detail = db.get_device_detail(mac)
     ip = req.ip
     if not ip and detail:
@@ -262,7 +588,7 @@ def ping_device(mac: str, req: PingRequest = PingRequest()) -> Dict[str, Any]:
 
 
 @app.post("/api/devices/{mac}/wol")
-def wake_device(mac: str) -> Dict[str, Any]:
+def wake_device(mac: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     port = db.get_setting_int("wol_port", 9)
     ok = scanner.send_wake_on_lan(mac, port=port)
     if not ok:
@@ -272,14 +598,14 @@ def wake_device(mac: str) -> Dict[str, Any]:
 
 
 @app.post("/api/devices/{mac}/confirm")
-def confirm_device(mac: str) -> Dict[str, Any]:
+def confirm_device(mac: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     db.confirm_device(mac)
     db.log_event("INFO", "confirm", "Device confirmed by operator", mac_address=normalize_mac(mac))
     return {"ok": True, "mac": normalize_mac(mac)}
 
 
 @app.post("/api/devices/{mac}/credentials")
-def update_credentials(mac: str, req: CredentialsUpdateRequest) -> Dict[str, Any]:
+def update_credentials(mac: str, req: CredentialsUpdateRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     detail = db.get_device_detail(mac)
     if not detail:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -306,8 +632,37 @@ def update_credentials(mac: str, req: CredentialsUpdateRequest) -> Dict[str, Any
     return {"ok": True, "mac": normalize_mac(mac)}
 
 
+@app.get("/api/devices/{mac}/reveal-password")
+def reveal_device_password(mac: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    detail = db.get_device_detail(mac)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Device not found")
+    dev = detail["device"]
+    db.log_event(
+        "INFO",
+        "credentials",
+        f"Admin '{user['username']}' revealed stored password",
+        mac_address=normalize_mac(mac),
+    )
+    return {"mac": normalize_mac(mac), "remote_password": str(dev.get("remote_password") or "")}
+
+
+@app.post("/api/devices/bulk-tag")
+def bulk_tag_devices(req: BulkTagRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    updated = db.append_device_tags(req.macs, req.tags)
+    db.log_event("INFO", "tags", f"Bulk tagged {updated} device(s) with '{req.tags}'")
+    return {"ok": True, "updated": updated}
+
+
+@app.post("/api/devices/bulk-delete")
+def bulk_delete_devices(req: BulkDeleteRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    deleted = db.delete_devices(req.macs)
+    db.log_event("WARNING", "delete", f"Admin '{user['username']}' deleted {deleted} device(s)")
+    return {"ok": True, "deleted": deleted}
+
+
 @app.get("/api/devices/{mac}/rdp")
-def download_rdp(mac: str, ip: Optional[str] = Query(default=None)):
+def download_rdp(mac: str, ip: Optional[str] = Query(default=None), user: Dict[str, str] = Depends(auth.require_user)):
     detail = db.get_device_detail(mac)
     if not detail:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -342,8 +697,349 @@ def download_rdp(mac: str, ip: Optional[str] = Query(default=None)):
     )
 
 
+# ----------------- PC GROUPS & REMOTE BROWSER ORCHESTRATION -----------------
+
+
+def _validate_group_payload(req: GroupUpsertRequest) -> None:
+    if not req.name or not req.name.strip():
+        raise HTTPException(status_code=400, detail="Group name is required")
+    if req.default_target_port is not None and not (1 <= int(req.default_target_port) <= 65535):
+        raise HTTPException(status_code=400, detail="Port must be between 1 and 65535")
+
+
+def _filter_group_members(group: Dict[str, Any], macs: Optional[List[str]]) -> List[Dict[str, Any]]:
+    members = list(group.get("members") or [])
+    if macs is not None:
+        wanted = {normalize_mac(m) for m in macs if str(m).strip()}
+        members = [m for m in members if normalize_mac(m.get("mac_address", "")) in wanted]
+    if not members:
+        raise HTTPException(status_code=400, detail="No target PCs selected in this group")
+    return members
+
+
+def _resolve_group_launch_options(group: Dict[str, Any], req: GroupLaunchRequest) -> Dict[str, Any]:
+    browser = (req.browser if req.browser is not None else group.get("default_browser") or "chrome").strip().lower()
+    if browser not in ("chrome", "edge", "ie"):
+        raise HTTPException(status_code=400, detail="Browser must be 'chrome', 'edge', or 'ie'")
+
+    window_mode = (req.window_mode if req.window_mode is not None else group.get("default_window_mode") or "normal").strip().lower()
+    if window_mode not in ("normal", "kiosk", "fullscreen", "app"):
+        raise HTTPException(status_code=400, detail="Window mode must be normal, kiosk, fullscreen, or app")
+
+    if req.url_mode is not None:
+        url_mode = req.url_mode.strip().lower()
+    elif req.custom_url is not None and req.target_ip is None:
+        url_mode = "custom"
+    elif req.target_ip is not None and req.custom_url is None:
+        url_mode = "structured"
+    else:
+        url_mode = str(group.get("default_url_mode") or "structured").strip().lower()
+
+    protocol = req.protocol if req.protocol is not None else str(group.get("default_protocol") or "http")
+    target_ip = req.target_ip if req.target_ip is not None else str(group.get("default_target_ip") or "")
+    target_port = req.target_port if req.target_port is not None else group.get("default_target_port")
+    path = req.path if req.path is not None else str(group.get("default_path") or "")
+    custom_url = req.custom_url if req.custom_url is not None else str(group.get("default_custom_url") or "")
+
+    try:
+        target_url = remote_actions.build_target_url(
+            url_mode=url_mode,
+            protocol=protocol,
+            target_ip=target_ip,
+            target_port=target_port,
+            path=path,
+            custom_url=custom_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    incognito = bool(req.incognito if req.incognito is not None else group.get("default_incognito", False))
+    close_existing = bool(req.close_existing if req.close_existing is not None else group.get("default_close_existing", False))
+    boot_delay_sec = max(
+        0,
+        min(
+            int(req.boot_delay_sec if req.boot_delay_sec is not None else group.get("default_boot_delay_sec", 10)),
+            120,
+        ),
+    )
+    wake_timeout_sec = max(
+        10,
+        min(
+            int(req.wake_timeout_sec if req.wake_timeout_sec is not None else group.get("default_wake_timeout_sec", 120)),
+            600,
+        ),
+    )
+
+    return {
+        "browser": browser,
+        "target_url": target_url,
+        "window_mode": window_mode,
+        "incognito": incognito,
+        "close_existing": close_existing,
+        "boot_delay_sec": boot_delay_sec,
+        "wake_timeout_sec": wake_timeout_sec,
+    }
+
+
+@app.get("/api/groups")
+def get_groups_endpoint(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    return {"groups": db.list_device_groups(include_secrets=False)}
+
+
+@app.get("/api/groups/setup-script")
+def get_group_setup_script(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    return {
+        "filename": "netpulse_target_setup.bat",
+        "script": remote_actions.generate_target_setup_bat(),
+    }
+
+
+@app.post("/api/groups")
+def create_group_endpoint(req: GroupUpsertRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    _validate_group_payload(req)
+    group_id = db.create_device_group(
+        name=req.name,
+        description=req.description,
+        color=req.color,
+        default_browser=req.default_browser,
+        default_url_mode=req.default_url_mode,
+        default_protocol=req.default_protocol,
+        default_target_ip=req.default_target_ip,
+        default_target_port=req.default_target_port,
+        default_path=req.default_path,
+        default_custom_url=req.default_custom_url,
+        default_window_mode=req.default_window_mode,
+        default_incognito=req.default_incognito,
+        default_close_existing=req.default_close_existing,
+        default_boot_delay_sec=req.default_boot_delay_sec,
+        default_wake_timeout_sec=req.default_wake_timeout_sec,
+        remote_user=req.remote_user,
+        remote_password=req.remote_password or "",
+        macs=req.macs,
+    )
+    grp = db.get_device_group(group_id, include_secrets=False)
+    db.log_event("INFO", "groups", f"Created PC group '{req.name.strip()}' ({len(req.macs)} PCs)")
+    return {"ok": True, "group": grp}
+
+
+def _update_group_impl(group_id: int, req: GroupUpsertRequest, user: Dict[str, str]) -> Dict[str, Any]:
+    _validate_group_payload(req)
+    updated = db.update_device_group(
+        group_id,
+        name=req.name,
+        description=req.description,
+        color=req.color,
+        default_browser=req.default_browser,
+        default_url_mode=req.default_url_mode,
+        default_protocol=req.default_protocol,
+        default_target_ip=req.default_target_ip,
+        default_target_port=req.default_target_port,
+        default_path=req.default_path,
+        default_custom_url=req.default_custom_url,
+        default_window_mode=req.default_window_mode,
+        default_incognito=req.default_incognito,
+        default_close_existing=req.default_close_existing,
+        default_boot_delay_sec=req.default_boot_delay_sec,
+        default_wake_timeout_sec=req.default_wake_timeout_sec,
+        remote_user=req.remote_user,
+        remote_password=req.remote_password,
+        macs=req.macs,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="PC group not found")
+    grp = db.get_device_group(group_id, include_secrets=False)
+    db.log_event("INFO", "groups", f"Updated PC group '{req.name.strip()}' (id={group_id})")
+    return {"ok": True, "group": grp}
+
+
+@app.put("/api/groups/{group_id}")
+def put_group_endpoint(group_id: int, req: GroupUpsertRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    return _update_group_impl(group_id, req, user)
+
+
+@app.post("/api/groups/{group_id}")
+def post_group_endpoint(group_id: int, req: GroupUpsertRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    return _update_group_impl(group_id, req, user)
+
+
+@app.delete("/api/groups/{group_id}")
+def delete_group_endpoint(group_id: int, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    grp = db.get_device_group(group_id, include_secrets=False)
+    if not grp or not db.delete_device_group(group_id):
+        raise HTTPException(status_code=404, detail="PC group not found")
+    db.log_event("WARNING", "groups", f"Admin '{user['username']}' deleted PC group '{grp['name']}'")
+    return {"ok": True}
+
+
+@app.get("/api/groups/{group_id}/reveal-password")
+def reveal_group_password(group_id: int, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    grp = db.get_device_group(group_id, include_secrets=True)
+    if not grp:
+        raise HTTPException(status_code=404, detail="PC group not found")
+    db.log_event("INFO", "credentials", f"Admin '{user['username']}' revealed password for group '{grp['name']}'")
+    return {"group_id": group_id, "remote_password": str(grp.get("remote_password") or "")}
+
+
+@app.post("/api/groups/{group_id}/wol")
+def wake_group_endpoint(
+    group_id: int,
+    req: GroupWolRequest = GroupWolRequest(),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    grp = db.get_device_group(group_id, include_secrets=False)
+    if not grp:
+        raise HTTPException(status_code=404, detail="PC group not found")
+    members = _filter_group_members(grp, req.macs)
+    wol_port = db.get_setting_int("wol_port", 9)
+    res = remote_actions.wake_group_members(members, wol_port=wol_port)
+    db.log_event(
+        "INFO",
+        "wol",
+        f"Group WoL for '{grp['name']}': sent {res['sent_count']}/{res['total']} packets on UDP/{wol_port}",
+        port=wol_port,
+    )
+    return {"group_id": group_id, "group_name": grp["name"], **res}
+
+
+@app.post("/api/groups/{group_id}/launch-browser")
+async def launch_browser_group_endpoint(
+    group_id: int,
+    req: GroupLaunchRequest = GroupLaunchRequest(),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    grp = db.get_device_group(group_id, include_secrets=True)
+    if not grp:
+        raise HTTPException(status_code=404, detail="PC group not found")
+    members = _filter_group_members(grp, req.macs)
+    opts = _resolve_group_launch_options(grp, req)
+
+    res = await remote_actions.launch_browser_on_group(
+        grp,
+        members,
+        browser=opts["browser"],
+        url=opts["target_url"],
+        window_mode=opts["window_mode"],
+        incognito=opts["incognito"],
+        close_existing=opts["close_existing"],
+    )
+    db.log_event(
+        "INFO" if res["failed"] == 0 else "WARNING",
+        "remote_browser",
+        f"Launched {opts['browser']} ({opts['target_url']}) on '{grp['name']}': {res['succeeded']}/{res['total']} succeeded",
+    )
+    return {"group_id": group_id, "group_name": grp["name"], **res}
+
+
+@app.post("/api/groups/{group_id}/wake-and-launch")
+async def wake_and_launch_group_endpoint(
+    group_id: int,
+    req: GroupLaunchRequest = GroupLaunchRequest(),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    grp = db.get_device_group(group_id, include_secrets=True)
+    if not grp:
+        raise HTTPException(status_code=404, detail="PC group not found")
+    members = _filter_group_members(grp, req.macs)
+    opts = _resolve_group_launch_options(grp, req)
+    wol_port = db.get_setting_int("wol_port", 9)
+
+    res = await remote_actions.wake_and_launch_group(
+        grp,
+        members,
+        browser=opts["browser"],
+        url=opts["target_url"],
+        window_mode=opts["window_mode"],
+        incognito=opts["incognito"],
+        close_existing=opts["close_existing"],
+        boot_delay_sec=opts["boot_delay_sec"],
+        wake_timeout_sec=opts["wake_timeout_sec"],
+        wol_port=wol_port,
+    )
+    db.log_event(
+        "INFO" if res["failed"] == 0 else "WARNING",
+        "wake_and_launch",
+        f"Wake & Launch {opts['browser']} ({opts['target_url']}) on '{grp['name']}': {res['succeeded']}/{res['total']} succeeded",
+    )
+    return {"group_id": group_id, "group_name": grp["name"], **res}
+
+
+@app.post("/api/devices/{mac}/launch-browser")
+async def launch_browser_device_endpoint(
+    mac: str,
+    req: DeviceLaunchRequest,
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    detail = db.get_device_detail(mac)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Device not found")
+    dev = dict(detail["device"])
+    ips_df = detail["ip_history"]
+    ip = str(ips_df.iloc[0]["ip_address"]).strip() if not ips_df.empty else ""
+    if not ip:
+        raise HTTPException(status_code=400, detail="No IP address available for this device")
+
+    browser = req.browser.strip().lower()
+    if browser not in ("chrome", "edge", "ie"):
+        raise HTTPException(status_code=400, detail="Browser must be 'chrome', 'edge', or 'ie'")
+    window_mode = req.window_mode.strip().lower()
+    if window_mode not in ("normal", "kiosk", "fullscreen", "app"):
+        raise HTTPException(status_code=400, detail="Window mode must be normal, kiosk, fullscreen, or app")
+
+    try:
+        target_url = remote_actions.build_target_url(
+            url_mode=req.url_mode,
+            protocol=req.protocol,
+            target_ip=req.target_ip,
+            target_port=req.target_port,
+            path=req.path,
+            custom_url=req.custom_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    grp = db.get_device_group(req.group_id, include_secrets=True) if req.group_id is not None else None
+    member = {
+        "mac_address": dev["mac_address"],
+        "current_ip": ip,
+        "hostname": dev.get("hostname", ""),
+        "custom_name": dev.get("custom_name", ""),
+        "remote_user": dev.get("remote_user", ""),
+        "remote_password": dev.get("remote_password", ""),
+    }
+    username, password, cred_src = remote_actions.resolve_member_credentials(member, grp)
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="No device or group Windows credentials configured")
+
+    res = await remote_actions.launch_browser_on_host(
+        ip,
+        username,
+        password,
+        browser=browser,
+        url=target_url,
+        window_mode=window_mode,
+        incognito=req.incognito,
+        close_existing=req.close_existing,
+    )
+    db.log_event(
+        "INFO" if res.get("ok") else "WARNING",
+        "remote_browser",
+        f"Single-PC launch {browser} ({target_url}) on {ip}: {res.get('message')}",
+        mac_address=normalize_mac(mac),
+        ip_address=ip,
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "mac_address": normalize_mac(mac),
+        "ip_address": ip,
+        "browser": browser,
+        "target_url": target_url,
+        "credential_source": cred_src,
+        "message": str(res.get("message") or ""),
+    }
+
+
 @app.get("/api/latency")
-def get_latency_map() -> Dict[str, Any]:
+def get_latency_map(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
     devices = _df_records(db.get_all_devices())
     snapshot = _df_records(db.get_latest_latency_snapshot())
     snap_by_mac = {normalize_mac(str(r.get("mac_address", ""))): r for r in snapshot}
@@ -479,7 +1175,7 @@ def get_latency_map() -> Dict[str, Any]:
 
 
 @app.post("/api/latency/sweep")
-async def run_latency_sweep(req: LatencySweepRequest = LatencySweepRequest()) -> Dict[str, Any]:
+async def run_latency_sweep(req: LatencySweepRequest = LatencySweepRequest(), user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     devices = _df_records(db.get_all_devices())
     targets = [
         {
@@ -509,7 +1205,7 @@ async def run_latency_sweep(req: LatencySweepRequest = LatencySweepRequest()) ->
 
 
 @app.post("/api/ports/scan")
-async def scan_host_ports(req: PortScanRequest) -> Dict[str, Any]:
+async def scan_host_ports(req: PortScanRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     ip = req.ip.strip()
     try:
         ipaddress.ip_address(ip)
@@ -540,24 +1236,35 @@ async def scan_host_ports(req: PortScanRequest) -> Dict[str, Any]:
             for port, (svc_name, is_open) in sorted(audited.items())
         ]
 
+    open_ports = [r["port"] for r in results if r["state"] == "OPEN"]
+    dev_index = db.get_device_index()
+    dev_meta = dev_index.get("by_ip", {}).get(ip, {})
+    mac = str(dev_meta.get("mac_address") or "")
+    tags = str(dev_meta.get("tags") or "")
+
+    db.save_port_audit(ip, mac, open_ports)
+    baseline = db.get_port_baseline(ip, open_ports)
+    alerts.evaluate_port_alerts(ip, mac, open_ports, baseline.get("newly_open", []), tags=tags)
+
     db.log_event(
         "INFO",
         "port_scan",
-        f"Port audit on {ip}: {sum(1 for r in results if r['state'] == 'OPEN')}/{len(results)} open",
+        f"Port audit on {ip}: {len(open_ports)}/{len(results)} open",
+        mac_address=mac,
         ip_address=ip,
     )
-    return {"ip": ip, "results": results}
+    return {"ip": ip, "results": results, "baseline": baseline}
 
 
 @app.get("/api/sessions")
-def get_live_sessions() -> Dict[str, Any]:
+def get_live_sessions(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
     device_index = db.get_device_index()
     snapshot = sessions.get_snapshot(device_index=device_index)
     return snapshot
 
 
 @app.get("/api/health")
-def get_health(subnet: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+def get_health(subnet: Optional[str] = Query(default=None), user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
     subnets = _df_records(db.get_subnet_utilization())
     conflicts = _df_records(db.detect_ip_conflicts())
     events = _df_records(db.get_recent_events(limit=40))
@@ -682,8 +1389,8 @@ def get_health(subnet: Optional[str] = Query(default=None)) -> Dict[str, Any]:
 
 
 @app.get("/api/settings")
-def get_settings() -> Dict[str, Any]:
-    return {
+def get_settings(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    data: Dict[str, Any] = {
         "ping_count": db.get_setting_int("ping_count", 4),
         "prune_days": db.get_setting_int("prune_days", 30),
         "wol_port": db.get_setting_int("wol_port", 9),
@@ -691,12 +1398,22 @@ def get_settings() -> Dict[str, Any]:
         "auto_reconcile": db.get_setting("auto_reconcile", "off"),
         "default_cidrs": ", ".join(_get_configured_cidrs()),
         "ui_language": db.get_setting("ui_language", "ar"),
-        "db_path": str(config.DB_FILE),
+        "auto_scan_minutes": db.get_setting_int("auto_scan_minutes", 0),
+        "auto_latency_minutes": db.get_setting_int("auto_latency_minutes", 0),
+        "auto_conflict_minutes": db.get_setting_int("auto_conflict_minutes", 1),
+        "auto_sessions_seconds": db.get_setting_int("auto_sessions_seconds", 30),
+        "quarantine_enabled": db.get_setting("quarantine_enabled", "off"),
+        "quarantine_dry_run": db.get_setting("quarantine_dry_run", "on"),
+        "quarantine_vendor_allowlist": db.get_setting("quarantine_vendor_allowlist", ""),
+        "snmp_community": db.get_setting("snmp_community", ""),
     }
+    if user.get("role") == "admin":
+        data["db_path"] = str(config.DB_FILE)
+    return data
 
 
 @app.post("/api/settings")
-def update_settings(req: SettingsUpdateRequest) -> Dict[str, Any]:
+def update_settings(req: SettingsUpdateRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     if req.ping_count is not None:
         db.set_setting("ping_count", max(1, min(req.ping_count, 20)))
     if req.prune_days is not None:
@@ -709,6 +1426,22 @@ def update_settings(req: SettingsUpdateRequest) -> Dict[str, Any]:
         db.set_setting("auto_reconcile", "on" if req.auto_reconcile == "on" else "off")
     if req.ui_language is not None and req.ui_language in ("ar", "en"):
         db.set_setting("ui_language", req.ui_language)
+    if req.auto_scan_minutes is not None:
+        db.set_setting("auto_scan_minutes", max(0, min(req.auto_scan_minutes, 1440)))
+    if req.auto_latency_minutes is not None:
+        db.set_setting("auto_latency_minutes", max(0, min(req.auto_latency_minutes, 1440)))
+    if req.auto_conflict_minutes is not None:
+        db.set_setting("auto_conflict_minutes", max(0, min(req.auto_conflict_minutes, 60)))
+    if req.auto_sessions_seconds is not None:
+        db.set_setting("auto_sessions_seconds", max(0, min(req.auto_sessions_seconds, 3600)))
+    if req.quarantine_enabled is not None:
+        db.set_setting("quarantine_enabled", "on" if req.quarantine_enabled == "on" else "off")
+    if req.quarantine_dry_run is not None:
+        db.set_setting("quarantine_dry_run", "on" if req.quarantine_dry_run == "on" else "off")
+    if req.quarantine_vendor_allowlist is not None:
+        db.set_setting("quarantine_vendor_allowlist", req.quarantine_vendor_allowlist.strip())
+    if req.snmp_community is not None:
+        db.set_setting("snmp_community", req.snmp_community.strip())
     if req.default_cidrs is not None:
         valid_nets, invalid = scanner.parse_and_validate_subnets(
             [t.strip() for t in req.default_cidrs.split(",") if t.strip()]
@@ -718,15 +1451,417 @@ def update_settings(req: SettingsUpdateRequest) -> Dict[str, Any]:
         db.set_setting("default_cidrs", ",".join(str(n) for n in valid_nets))
 
     db.log_event("INFO", "settings", "Updated dashboard settings")
-    return get_settings()
+    return get_settings(user=user)
 
 
 @app.post("/api/database/backup")
-def create_backup() -> Dict[str, Any]:
+def create_backup(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     path = db.backup_database()
     if not path:
         raise HTTPException(status_code=500, detail="Backup failed")
-    return {"ok": True, "path": str(path)}
+    db.log_event("INFO", "backup", f"Created database backup {path.name}")
+    return {"ok": True, "path": str(path), "filename": path.name}
+
+
+@app.get("/api/database/backups")
+def get_backups(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    items = db.list_backups()
+    return {
+        "backups": [
+            {
+                "name": str(b.get("file") or b.get("name") or ""),
+                "size_kb": b["size_kb"],
+                "modified": b["modified"],
+            }
+            for b in items
+        ]
+    }
+
+
+@app.post("/api/database/restore")
+def restore_backup(req: RestoreRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Restore confirmation checkbox is required")
+    backup_dir = (config.BASE_DIR / "backups").resolve()
+    candidate = (backup_dir / Path(req.filename).name).resolve()
+    if candidate.parent != backup_dir or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Backup file not found")
+    ok, msg = db.restore_database(candidate)
+    if not ok:
+        raise HTTPException(status_code=500, detail=msg)
+    db.log_event("WARNING", "restore", f"Admin '{user['username']}' restored database from {candidate.name}")
+    return {"ok": True, "message": msg}
+
+
+@app.post("/api/maintenance/prune")
+def prune_maintenance(req: PruneRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Confirmation is required")
+    days = max(1, min(int(req.days), 3650))
+    if req.target == "events":
+        removed = db.prune_events(days=days)
+        db.log_event("INFO", "prune", f"Pruned {removed} event(s) older than {days} days")
+        return {"ok": True, "target": "events", "removed": removed}
+    if req.target == "offline_devices":
+        removed = db.prune_offline_devices(days=days)
+        db.log_event("INFO", "prune", f"Pruned {removed} offline device(s) older than {days} days")
+        return {"ok": True, "target": "offline_devices", "removed": removed}
+    raise HTTPException(status_code=400, detail="Unknown prune target")
+
+
+# ----------------- ACCESS CONTROL (WINDOWS FIREWALL) -----------------
+
+
+@app.get("/api/policies")
+def list_policies(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    policies = _df_records(db.list_access_policies())
+    return {
+        "policies": policies,
+        "summary": db.get_policy_summary(),
+        "is_windows_admin": access_control.is_windows_admin(),
+    }
+
+
+@app.post("/api/policies")
+def create_policy(req: PolicyCreateRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    ok, msg = access_control.validate_policy(req.ip_address, req.port, req.direction)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    policy_id = db.create_access_policy(
+        mac_address=req.mac_address,
+        ip_address=req.ip_address,
+        port=req.port,
+        direction=req.direction,
+        note=req.note,
+    )
+    policy = db.get_access_policy(policy_id)
+    applied = False
+    apply_msg = ""
+    if req.apply_now and policy:
+        applied, apply_msg = access_control.apply_policy(policy)
+        db.set_access_policy_result(
+            policy_id,
+            access_control.rule_name(policy_id) if applied else "",
+            "" if applied else apply_msg,
+        )
+    db.log_event(
+        "WARNING",
+        "firewall",
+        f"Created policy #{policy_id} blocking {req.ip_address}" + (f":{req.port}" if req.port else ""),
+        mac_address=normalize_mac(req.mac_address),
+        ip_address=req.ip_address.strip(),
+        port=req.port,
+    )
+    return {"ok": True, "id": policy_id, "applied": applied, "message": apply_msg}
+
+
+@app.post("/api/policies/{policy_id}/toggle")
+def toggle_policy(policy_id: int, req: PolicyToggleRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    policy = db.get_access_policy(policy_id)
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    db.set_access_policy_enabled(policy_id, req.enabled)
+    policy["enabled"] = 1 if req.enabled else 0
+    if req.enabled:
+        ok, msg = access_control.apply_policy(policy)
+        db.set_access_policy_result(policy_id, access_control.rule_name(policy_id) if ok else "", "" if ok else msg)
+    else:
+        ok, msg = access_control.remove_policy(policy_id)
+        db.set_access_policy_result(policy_id, "", "" if ok else msg)
+    db.log_event(
+        "INFO",
+        "firewall",
+        f"{'Enabled' if req.enabled else 'Disabled'} policy #{policy_id}",
+        ip_address=str(policy.get("ip_address") or ""),
+    )
+    return {"ok": True, "applied": ok, "message": msg}
+
+
+@app.delete("/api/policies/{policy_id}")
+def delete_policy(policy_id: int, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    policy = db.get_access_policy(policy_id)
+    if not policy:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    if access_control.is_windows_admin():
+        access_control.remove_policy(policy_id)
+    db.delete_access_policy(policy_id)
+    db.log_event("WARNING", "firewall", f"Deleted policy #{policy_id}", ip_address=str(policy.get("ip_address") or ""))
+    return {"ok": True}
+
+
+@app.post("/api/policies/reconcile")
+def reconcile_policies(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if not access_control.is_windows_admin():
+        raise HTTPException(
+            status_code=403,
+            detail="The dashboard is not running as Administrator. Restart elevated to reconcile firewall rules.",
+        )
+    all_policies = _df_records(db.list_access_policies())
+    managed_rules = access_control.list_managed_rules()
+    drift = access_control.classify_policy_drift(all_policies, managed_rules)
+
+    applied_count = 0
+    removed_orphans = 0
+    errors = []
+    for pol in all_policies:
+        pid = int(pol["id"])
+        state = drift.get(pid)
+        if state in ("missing", "applied") and bool(pol.get("enabled")):
+            if state == "missing":
+                ok, msg = access_control.apply_policy(pol)
+                db.set_access_policy_result(
+                    pid,
+                    access_control.rule_name(pid) if ok else "",
+                    "" if ok else msg,
+                )
+                if ok:
+                    applied_count += 1
+                else:
+                    errors.append({"id": pid, "error": msg})
+        elif state == "orphaned":
+            ok_rm, msg_rm = access_control.remove_policy(pid)
+            if ok_rm:
+                removed_orphans += 1
+                db.set_access_policy_result(pid, "", "")
+            else:
+                errors.append({"id": pid, "error": msg_rm})
+
+    db.log_event("INFO", "firewall", f"Reconciled policies: {applied_count} applied, {removed_orphans} orphans removed")
+    return {
+        "ok": True,
+        "applied": applied_count,
+        "removed_orphans": removed_orphans,
+        "errors": errors,
+    }
+
+
+@app.get("/api/firewall/rules")
+def get_firewall_rules(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    is_admin_win = access_control.is_windows_admin()
+    policies = _df_records(db.list_access_policies())
+    if not is_admin_win:
+        return {
+            "is_windows_admin": False,
+            "managed_rules": [],
+            "drift": {int(p["id"]): "unknown" for p in policies},
+            "error": "Not running elevated",
+        }
+    rules = access_control.list_managed_rules()
+    drift = access_control.classify_policy_drift(policies, rules)
+    return {
+        "is_windows_admin": True,
+        "managed_rules": rules,
+        "drift": drift,
+        "error": "",
+    }
+
+
+# ----------------- REPORTS / EXPORT / IMPORT -----------------
+
+
+@app.get("/api/export/devices.{fmt}")
+def export_devices(
+    fmt: str,
+    include_credentials: bool = Query(default=False),
+    user: Dict[str, str] = Depends(auth.require_user),
+):
+    if include_credentials and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only admins can export credentials")
+
+    df = db.get_all_devices()
+    if not include_credentials and not df.empty and "remote_password" in df.columns:
+        df = df.copy()
+        df["remote_password"] = df["remote_password"].apply(lambda x: "••••••" if x else "")
+
+    subnet_info = ", ".join(_get_configured_cidrs())
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    if fmt == "docx":
+        buf = exporter.generate_word_report(df, subnet_info, include_credentials=include_credentials)
+        return StreamingResponse(
+            buf,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="netpulse_devices_{ts_tag}.docx"'},
+        )
+    if fmt == "xlsx":
+        buf = exporter.generate_excel_report(df, subnet_info, include_credentials=include_credentials)
+        return StreamingResponse(
+            buf,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="netpulse_devices_{ts_tag}.xlsx"'},
+        )
+    if fmt == "csv":
+        csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="netpulse_devices_{ts_tag}.csv"'},
+        )
+    raise HTTPException(status_code=400, detail="Unsupported export format. Use docx, xlsx, or csv.")
+
+
+@app.post("/api/import/devices")
+async def import_devices(
+    file: UploadFile = File(...),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    raw = await file.read()
+    try:
+        df = pd.read_csv(io.BytesIO(raw))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid CSV file: {exc}")
+    updated, inserted = db.import_devices_from_df(df)
+    db.log_event("INFO", "import", f"Imported CSV: {inserted} inserted, {updated} updated")
+    return {"ok": True, "inserted": inserted, "updated": updated}
+
+
+# ----------------- TIER 1 & TIER 2 ROUTES -----------------
+
+
+@app.get("/api/health/ready")
+def health_ready():
+    try:
+        conn = db.get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+        return {"ready": True}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Database not writable: {exc}")
+
+
+@app.get("/api/health/live")
+def health_live(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    live = monitor.get_live_health()
+    live["unread_alerts"] = alerts.unread_count()
+    return live
+
+
+@app.get("/api/alerts")
+def get_alerts_endpoint(
+    include_acknowledged: bool = Query(default=False),
+    user: Dict[str, str] = Depends(auth.require_user),
+) -> Dict[str, Any]:
+    return {
+        "alerts": alerts.list_alerts(include_acknowledged=include_acknowledged),
+        "unread_count": alerts.unread_count(),
+    }
+
+
+@app.post("/api/alerts/{alert_id}/ack")
+def ack_alert_endpoint(alert_id: int, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    if not alerts.acknowledge_alert(alert_id, user["username"]):
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return {"ok": True}
+
+
+@app.post("/api/alerts/ack-all")
+def ack_all_alerts_endpoint(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    count = alerts.acknowledge_all(user["username"])
+    return {"ok": True, "acknowledged": count}
+
+
+@app.post("/api/alerts/{alert_id}/snooze")
+def snooze_alert_endpoint(
+    alert_id: int,
+    req: SnoozeRequest = SnoozeRequest(),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    if not alerts.snooze_alert(alert_id, minutes=req.minutes):
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return {"ok": True}
+
+
+@app.get("/api/analytics")
+def get_analytics(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    return db.get_analytics_data()
+
+
+@app.post("/api/discovery/run")
+async def run_discovery_endpoint(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    res = await asyncio.to_thread(discovery.run_passive_discovery)
+    db.log_event(
+        "INFO",
+        "discovery",
+        f"Passive discovery: {res['mdns_ips']} mDNS, {res['ssdp_ips']} SSDP, {res['identities_updated']} updated",
+    )
+    return res
+
+
+@app.get("/api/discovery/identities")
+def list_identities(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str, Any]:
+    return {"identities": db.get_device_identities()}
+
+
+@app.post("/api/devices/{mac}/approve")
+def approve_device_endpoint(mac: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    return quarantine.approve_device(mac)
+
+
+@app.post("/api/devices/{mac}/quarantine")
+def quarantine_device_endpoint(mac: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    detail = db.get_device_detail(mac)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Device not found")
+    ips_df = detail["ip_history"]
+    ip = str(ips_df.iloc[0]["ip_address"]) if not ips_df.empty else ""
+    if not ip:
+        raise HTTPException(status_code=400, detail="No IP address available for quarantine")
+    return quarantine.quarantine_device(mac, ip)
+
+
+@app.post("/api/devices/{mac}/asset")
+def update_asset_endpoint(
+    mac: str,
+    req: AssetUpdateRequest,
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    detail = db.get_device_detail(mac)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Device not found")
+    db.update_device_asset(
+        mac=mac,
+        owner=req.owner,
+        location=req.location,
+        asset_tag=req.asset_tag,
+        warranty_expiry=req.warranty_expiry,
+        criticality=req.criticality,
+    )
+    db.log_event("INFO", "asset", f"Updated asset lifecycle metadata for {normalize_mac(mac)}", mac_address=normalize_mac(mac))
+    return {"ok": True}
+
+
+@app.get("/api/maintenance/prune-preview")
+def prune_preview(
+    target: str = Query(...),
+    days: int = Query(default=30),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    d = max(1, min(int(days), 3650))
+    if target == "offline_devices":
+        return {"target": target, "days": d, "count": db.count_prune_offline_devices(d)}
+    if target == "events":
+        return {"target": target, "days": d, "count": db.count_prune_events(d)}
+    raise HTTPException(status_code=400, detail="Unknown prune target")
+
+
+@app.get("/api/stream/events")
+async def stream_events(request: Request, user: Dict[str, str] = Depends(auth.require_user)):
+    async def event_gen():
+        while True:
+            if await request.is_disconnected():
+                break
+            payload = {
+                "unread_alerts": alerts.unread_count(),
+                "summary": db.get_inventory_summary(),
+                "live": monitor.get_live_health(),
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+            await asyncio.sleep(5)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
 # Serve built Vue frontend if dist/ exists (single-command production mode)
