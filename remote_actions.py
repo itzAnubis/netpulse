@@ -455,6 +455,115 @@ try {
 
 _REMOTE_LAUNCH_PS_B64 = base64.b64encode(_REMOTE_LAUNCH_PS.encode("utf-16le")).decode("ascii")
 
+_REMOTE_SLEEP_PS = r"""
+$ErrorActionPreference = 'Stop'
+$targetIp = $env:NP_TARGET_IP
+$rawUser = $env:NP_USER
+$rawPass = $env:NP_PASS
+
+if (-not $targetIp -or -not $rawUser -or -not $rawPass) {
+    Write-Output "ERR:Missing target IP or credentials"
+    exit 1
+}
+
+$fullUser = if ($rawUser -match '\\|@') { $rawUser } else { "$targetIp\$rawUser" }
+$secPass = ConvertTo-SecureString $rawPass -AsPlainText -Force
+$cred = New-Object System.Management.Automation.PSCredential($fullUser, $secPass)
+
+try {
+    $winrmSvc = Get-Service -Name WinRM -ErrorAction SilentlyContinue
+    if ($winrmSvc -and $winrmSvc.Status -ne 'Running') {
+        Start-Service -Name WinRM -ErrorAction SilentlyContinue
+    }
+    $th = (Get-Item WSMan:\localhost\Client\TrustedHosts -ErrorAction SilentlyContinue).Value
+    if ($th -ne '*') {
+        Set-Item WSMan:\localhost\Client\TrustedHosts -Value '*' -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+
+$sleepScript = {
+    $ErrorActionPreference = 'Stop'
+    $cmd = 'Start-Sleep -Seconds 2; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState(''Suspend'', $false, $false)'
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', $cmd) -WindowStyle Hidden
+    Write-Output 'OK:sleeping'
+}
+
+try {
+    $sessOpt = New-PSSessionOption -OpenTimeout 8000 -CancelTimeout 5000 -OperationTimeout 10000
+    $out = Invoke-Command -ComputerName $targetIp -Credential $cred -SessionOption $sessOpt -ScriptBlock $sleepScript
+    $line = ($out | Out-String).Trim()
+    if ($line -match 'OK:') {
+        Write-Output $line
+        exit 0
+    }
+    throw "Unexpected empty response from remote WinRM command"
+} catch {
+    $winrmErr = $_.Exception.Message
+    try {
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($sleepScript.ToString()))
+        $wmiCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded"
+        $wmiRes = Invoke-WmiMethod -ComputerName $targetIp -Credential $cred -Class Win32_Process -Name Create -ArgumentList $wmiCmd -ErrorAction Stop
+        if ($wmiRes -and $wmiRes.ReturnValue -eq 0) {
+            Write-Output "OK:wmi-sleeping"
+            exit 0
+        }
+        $rv = if ($wmiRes) { $wmiRes.ReturnValue } else { "null" }
+        Write-Output "ERR:WinRM failed ($winrmErr); WMI returned code $rv"
+        exit 1
+    } catch {
+        $wmiErr = $_.Exception.Message
+        if ($winrmErr -match 'TrustedHosts') {
+            Write-Output "ERR:Local PC WinRM TrustedHosts is not set. Run as Administrator on this dashboard PC: Set-Item WSMan:\localhost\Client\TrustedHosts -Value * -Force. Details: $winrmErr"
+        } else {
+            Write-Output "ERR:WinRM failed ($winrmErr); WMI fallback failed ($wmiErr)"
+        }
+        exit 1
+    }
+}
+"""
+
+_REMOTE_SLEEP_PS_B64 = base64.b64encode(_REMOTE_SLEEP_PS.encode("utf-16le")).decode("ascii")
+
+
+async def _run_encoded_ps(b64_script: str, env: Dict[str, str], timeout_sec: float) -> Dict[str, Any]:
+    """Executes an encoded PowerShell script and requires explicit OK: confirmation."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            b64_script,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=timeout_sec,
+        )
+        stdout_txt = stdout_b.decode("utf-8", errors="ignore").strip()
+        stderr_txt = stderr_b.decode("utf-8", errors="ignore").strip()
+
+        if proc.returncode == 0 and "OK:" in stdout_txt and "ERR:" not in stdout_txt:
+            return {"ok": True, "message": stdout_txt}
+
+        err_msg = ""
+        for line in stdout_txt.splitlines():
+            if line.startswith("ERR:"):
+                err_msg = line[4:].strip()
+                break
+        if not err_msg:
+            err_msg = stderr_txt or stdout_txt or f"PowerShell exited with code {proc.returncode} without OK confirmation"
+        return {"ok": False, "message": re.sub(r"\s+", " ", err_msg)[:400]}
+    except asyncio.TimeoutError:
+        return {"ok": False, "message": f"Timed out after {int(timeout_sec)}s waiting for WinRM"}
+    except Exception as exc:
+        return {"ok": False, "message": str(exc)}
+
 
 async def launch_browser_on_host(
     ip_address: str,
@@ -468,7 +577,7 @@ async def launch_browser_on_host(
     close_existing: bool = False,
     timeout_sec: float = 20.0,
 ) -> Dict[str, Any]:
-    """Connects to a Windows host over WinRM/PowerShell and launches Chrome/Edge in the active desktop session."""
+    """Connects to a Windows host over WinRM/PowerShell and launches Chrome/Edge/IE in the active desktop session."""
     clean_ip = str(ip_address or "").strip()
     if not clean_ip:
         return {"ok": False, "message": "No IP address available"}
@@ -488,46 +597,88 @@ async def launch_browser_on_host(
             "NP_CLOSE_EXISTING": "1" if close_existing else "0",
         }
     )
+    return await _run_encoded_ps(_REMOTE_LAUNCH_PS_B64, env, timeout_sec)
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            _REMOTE_LAUNCH_PS_B64,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(),
-            timeout=timeout_sec,
-        )
-        stdout_txt = stdout_b.decode("utf-8", errors="ignore").strip()
-        stderr_txt = stderr_b.decode("utf-8", errors="ignore").strip()
 
-        if proc.returncode == 0 and "OK:" in stdout_txt and "ERR:" not in stdout_txt:
+async def sleep_host(
+    ip_address: str,
+    username: str,
+    password: str,
+    *,
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    """Puts a remote Windows PC into S3 Sleep over WinRM (with WMI fallback)."""
+    clean_ip = str(ip_address or "").strip()
+    if not clean_ip:
+        return {"ok": False, "message": "No IP address available"}
+    if not username or not password:
+        return {"ok": False, "message": "Missing remote credentials"}
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "NP_TARGET_IP": clean_ip,
+            "NP_USER": username,
+            "NP_PASS": password,
+        }
+    )
+    return await _run_encoded_ps(_REMOTE_SLEEP_PS_B64, env, timeout_sec)
+
+
+async def sleep_group_members(
+    group: Dict[str, Any],
+    members: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Concurrently puts all target PCs in a group to Sleep."""
+
+    async def _sleep_member(member: Dict[str, Any]) -> Dict[str, Any]:
+        mac = normalize_mac(str(member.get("mac_address") or ""))
+        ip = str(member.get("current_ip") or "").strip()
+        name = _member_display_name(member)
+
+        if not ip:
             return {
-                "ok": True,
-                "message": stdout_txt,
+                "mac_address": mac,
+                "ip_address": "",
+                "name": name,
+                "ok": False,
+                "stage": "no_ip",
+                "credential_source": "none",
+                "message": "No known IP address for this PC",
             }
 
-        err_msg = ""
-        for line in stdout_txt.splitlines():
-            if line.startswith("ERR:"):
-                err_msg = line[4:].strip()
-                break
-        if not err_msg:
-            err_msg = stderr_txt or stdout_txt or f"PowerShell exited with code {proc.returncode} without OK confirmation"
-        return {"ok": False, "message": re.sub(r"\s+", " ", err_msg)[:400]}
-    except asyncio.TimeoutError:
-        return {"ok": False, "message": f"Timed out after {int(timeout_sec)}s waiting for WinRM"}
-    except Exception as exc:
-        return {"ok": False, "message": str(exc)}
+        user, pw, cred_src = resolve_member_credentials(member, group)
+        if not user or not pw:
+            return {
+                "mac_address": mac,
+                "ip_address": ip,
+                "name": name,
+                "ok": False,
+                "stage": "missing_credentials",
+                "credential_source": "none",
+                "message": "No device or group Windows credentials configured",
+            }
+
+        res = await sleep_host(ip, user, pw)
+        return {
+            "mac_address": mac,
+            "ip_address": ip,
+            "name": name,
+            "ok": bool(res.get("ok")),
+            "stage": "sleeping" if res.get("ok") else "sleep_failed",
+            "credential_source": cred_src,
+            "message": str(res.get("message") or ""),
+        }
+
+    results = list(await asyncio.gather(*(_sleep_member(m) for m in members)))
+    succeeded = sum(1 for r in results if r["ok"])
+    return {
+        "ok": succeeded == len(results) and len(results) > 0,
+        "total": len(results),
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "results": results,
+    }
 
 
 async def _ping_once(ip_address: str, timeout_ms: int = 1000) -> bool:
@@ -823,4 +974,69 @@ def generate_target_setup_bat() -> str:
         "echo NOTE: Make sure Wake-on-LAN (PME / Magic Packet) is also enabled in BIOS/UEFI.",
         "pause",
     ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+_SAFE_WIN_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,20}$")
+_FORBIDDEN_BAT_PW_CHARS = ('"', "'", "%", "^", "&", "|", "<", ">", "\r", "\n", "\x00")
+
+
+def generate_add_user_bat(
+    username: str = "netpulse",
+    password: str = "NetPulse@2026",
+    hide_from_login: bool = True,
+) -> str:
+    """Generates a Windows 7 & Windows 10 .bat script to create a local admin user for NetPulse."""
+    clean_user = str(username or "").strip()
+    if not _SAFE_WIN_USER_RE.match(clean_user):
+        raise ValueError("Username must be 1-20 characters using letters, numbers, '.', '_', or '-'")
+
+    clean_pw = str(password or "")
+    if not clean_pw or len(clean_pw) > 64:
+        raise ValueError("Password must be 1-64 characters")
+    if any(ch in clean_pw for ch in _FORBIDDEN_BAT_PW_CHARS):
+        raise ValueError("Password cannot contain quotes or batch shell characters (% ^ & | < >)")
+
+    lines = [
+        "@echo off",
+        "setlocal EnableExtensions",
+        f"title NetPulse Add Management User ({clean_user})",
+        "",
+        ":: Check Administrator privileges",
+        "net session >nul 2>&1",
+        "if %errorlevel% neq 0 (",
+        "    echo [ERROR] Please right-click this file and choose 'Run as administrator'.",
+        "    pause",
+        "    exit /b 1",
+        ")",
+        "",
+        f'echo [1/3] Creating or updating local user "{clean_user}"...',
+        f'net user "{clean_user}" "{clean_pw}" /add /Y >nul 2>&1 || net user "{clean_user}" "{clean_pw}" /Y',
+        "if %errorlevel% neq 0 (",
+        f'    echo [ERROR] Failed to create or update user "{clean_user}".',
+        "    pause",
+        "    exit /b 1",
+        ")",
+        "",
+        f'echo [2/3] Adding "{clean_user}" to local Administrators group...',
+        f'net localgroup Administrators "{clean_user}" /add >nul 2>&1',
+        f'powershell -NoProfile -ExecutionPolicy Bypass -Command "try {{ $sid = New-Object System.Security.Principal.SecurityIdentifier(\'S-1-5-32-544\'); $grp = $sid.Translate([System.Security.Principal.NTAccount]).Value.Split(\'\\\\\')[-1]; net localgroup $grp \'{clean_user}\' /add 2>$null | Out-Null }} catch {{}}"',
+        "",
+        f'echo [3/3] Setting password for "{clean_user}" to never expire...',
+        f'wmic useraccount where "name=\'{clean_user}\'" set PasswordExpires=FALSE >nul 2>&1',
+    ]
+
+    if hide_from_login:
+        lines.extend([
+            f'echo Hiding "{clean_user}" from the Windows login screen...',
+            f'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\SpecialAccounts\\UserList" /v "{clean_user}" /t REG_DWORD /d 0 /f >nul 2>&1',
+        ])
+
+    lines.extend([
+        "",
+        "echo.",
+        f'echo [DONE] User "{clean_user}" is ready for NetPulse WinRM.',
+        f'echo Enter "{clean_user}" and its password in your NetPulse PC Group credentials.',
+        "pause",
+    ])
     return "\r\n".join(lines) + "\r\n"

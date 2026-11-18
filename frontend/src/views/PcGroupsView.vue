@@ -50,6 +50,17 @@ const setupScriptText = ref('')
 const setupFilename = ref('netpulse_target_setup.bat')
 const loadingSetupScript = ref(false)
 
+// Add NetPulse user script modal state
+const addUserModalOpen = ref(false)
+const addUserForm = ref({
+  username: 'netpulse',
+  password: 'NetPulse@2026',
+  hide_from_login: true,
+})
+const addUserScriptText = ref('')
+const addUserFilename = ref('netpulse_add_netpulse.bat')
+const loadingAddUserScript = ref(false)
+
 // Execution & results modal state
 const execModalOpen = ref(false)
 const execRunning = ref(false)
@@ -349,20 +360,33 @@ function stopExecTimer() {
 async function runGroupAction(group, mode, overridePayload = {}, macsOverride = null) {
   const isWakeAndLaunch = mode === 'wake-and-launch'
   const isWolOnly = mode === 'wol'
+  const isSleep = mode === 'sleep'
+
+  if (isSleep) {
+    const confirmMsg =
+      lang.value === 'ar'
+        ? `هل تريد وضع جميع أجهزة "${group.name}" في وضع السكون (Sleep)؟`
+        : `Put all PCs in "${group.name}" to Sleep?`
+    if (!window.confirm(confirmMsg)) return
+  }
 
   execTitle.value = isWolOnly
     ? `${lang.value === 'ar' ? 'إيقاظ المجموعة (WoL)' : 'Wake Group (WoL)'} · ${group.name}`
-    : isWakeAndLaunch
-      ? `${lang.value === 'ar' ? 'إيقاظ وتشغيل المتصفح' : 'Wake & Launch Browser'} · ${group.name}`
-      : `${lang.value === 'ar' ? 'تشغيل المتصفح عن بُعد' : 'Open Remote Browser'} · ${group.name}`
+    : isSleep
+      ? `${lang.value === 'ar' ? 'وضع السكون للمجموعة (Sleep)' : 'Sleep Group'} · ${group.name}`
+      : isWakeAndLaunch
+        ? `${lang.value === 'ar' ? 'إيقاظ وتشغيل المتصفح' : 'Wake & Launch Browser'} · ${group.name}`
+        : `${lang.value === 'ar' ? 'تشغيل المتصفح عن بُعد' : 'Open Remote Browser'} · ${group.name}`
 
   execSubtitle.value = isWolOnly
     ? (lang.value === 'ar' ? 'جاري إرسال حزم Wake-on-LAN إلى أجهزة المجموعة...' : 'Sending Wake-on-LAN magic packets...')
-    : isWakeAndLaunch
-      ? (lang.value === 'ar'
-          ? 'جاري إيقاظ الأجهزة وانتظار استجابة كل جهاز على حدة ثم تشغيل المتصفح...'
-          : 'Waking PCs and polling ping independently per PC before launching browser...')
-      : (lang.value === 'ar' ? 'جاري الاتصال بالأجهزة عبر WinRM لتشغيل المتصفح...' : 'Connecting via WinRM to launch browser on target PCs...')
+    : isSleep
+      ? (lang.value === 'ar' ? 'جاري إرسال أمر السكون (Sleep) إلى أجهزة المجموعة عبر WinRM...' : 'Sending S3 Sleep command to target PCs via WinRM...')
+      : isWakeAndLaunch
+        ? (lang.value === 'ar'
+            ? 'جاري إيقاظ الأجهزة وانتظار استجابة كل جهاز على حدة ثم تشغيل المتصفح...'
+            : 'Waking PCs and polling ping independently per PC before launching browser...')
+        : (lang.value === 'ar' ? 'جاري الاتصال بالأجهزة عبر WinRM لتشغيل المتصفح...' : 'Connecting via WinRM to launch browser on target PCs...')
 
   execResult.value = null
   execRunning.value = true
@@ -522,8 +546,59 @@ function downloadSetupScript() {
   URL.revokeObjectURL(url)
 }
 
+async function openAddUserModal() {
+  addUserModalOpen.value = true
+  await refreshAddUserScript()
+}
+
+async function refreshAddUserScript() {
+  loadingAddUserScript.value = true
+  try {
+    const params = new URLSearchParams({
+      username: addUserForm.value.username.trim() || 'netpulse',
+      password: addUserForm.value.password,
+      hide_from_login: addUserForm.value.hide_from_login ? 'true' : 'false',
+    })
+    const res = await apiGet(`/api/groups/add-user-script?${params.toString()}`)
+    addUserScriptText.value = res.script || ''
+    addUserFilename.value = res.filename || 'netpulse_add_netpulse.bat'
+  } catch (err) {
+    addUserScriptText.value = ''
+    showToast(err.message, 'error')
+  } finally {
+    loadingAddUserScript.value = false
+  }
+}
+
+async function copyAddUserScript() {
+  if (!addUserScriptText.value) return
+  try {
+    await navigator.clipboard.writeText(addUserScriptText.value)
+    showToast(lang.value === 'ar' ? 'تم نسخ سكريبت إضافة المستخدم (.bat)' : 'Add user script (.bat) copied', 'success')
+  } catch {
+    showToast(lang.value === 'ar' ? 'تعذر النسخ التلقائي — انسخ النص يدوياً' : 'Clipboard failed — copy manually', 'warning')
+  }
+}
+
+function downloadAddUserScript() {
+  if (!addUserScriptText.value) return
+  const blob = new Blob([addUserScriptText.value], { type: 'application/x-bat' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = addUserFilename.value || 'netpulse_add_netpulse.bat'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 function stageBadge(resRow) {
   if (resRow.ok) {
+    if (resRow.stage === 'sleeping') {
+      return {
+        label: lang.value === 'ar' ? 'تم وضع السكون' : 'Sleeping',
+        cls: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30',
+      }
+    }
     return {
       label: lang.value === 'ar' ? 'تم التشغيل' : 'Launched',
       cls: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30',
@@ -571,6 +646,16 @@ onUnmounted(stopExecTimer)
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="isAdmin"
+          type="button"
+          @click="openAddUserModal"
+          class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant/50 text-on-surface hover:bg-surface-container font-label-md text-label-md shadow-xs transition-colors cursor-pointer"
+        >
+          <span class="material-symbols-outlined text-[18px] text-tertiary">person_add</span>
+          <span>{{ lang === 'ar' ? 'إضافة مستخدم NetPulse (.bat)' : 'Add NetPulse User' }}</span>
+        </button>
+
         <button
           type="button"
           @click="openSetupScriptModal"
@@ -831,6 +916,16 @@ onUnmounted(stopExecTimer)
           >
             <span class="material-symbols-outlined text-[16px] text-primary">power_settings_new</span>
             <span>{{ lang === 'ar' ? 'إيقاظ الكل (WoL)' : 'Wake All (WoL)' }}</span>
+          </button>
+
+          <button
+            type="button"
+            :disabled="!g.total_count"
+            @click="runGroupAction(g, 'sleep')"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-container hover:bg-surface-container-high text-on-surface text-xs font-semibold disabled:opacity-40 transition-colors cursor-pointer"
+          >
+            <span class="material-symbols-outlined text-[16px] text-amber-600">bedtime</span>
+            <span>{{ lang === 'ar' ? 'سكون الكل' : 'Sleep All' }}</span>
           </button>
 
           <button
@@ -1600,6 +1695,119 @@ onUnmounted(stopExecTimer)
             type="button"
             @click="downloadSetupScript"
             class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary-container hover:bg-primary text-on-primary text-xs font-semibold cursor-pointer"
+          >
+            <span class="material-symbols-outlined text-[16px]">download</span>
+            <span>{{ lang === 'ar' ? 'تحميل ملف .bat' : 'Download .bat' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Add NetPulse User (.bat) Modal -->
+    <div
+      v-if="addUserModalOpen"
+      class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
+      @click.self="addUserModalOpen = false"
+    >
+      <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+        <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
+          <div>
+            <h3 class="font-headline-md text-headline-md text-on-surface">
+              {{ lang === 'ar' ? 'إضافة مستخدم NetPulse للأجهزة (.bat)' : 'Add NetPulse User (.bat)' }}
+            </h3>
+            <p class="text-xs text-on-surface-variant mt-0.5">
+              {{
+                lang === 'ar'
+                  ? 'أنشئ وحمّل ملف .bat لإنشاء حساب مسؤول موحد على أجهزة المعمل (Windows 7 & 10) بدون تغيير حساب المستخدم الحالي.'
+                  : 'Generate a .bat file to create a shared local admin account on lab PCs (Windows 7 & 10) without replacing existing users.'
+              }}
+            </p>
+          </div>
+          <button
+            type="button"
+            @click="addUserModalOpen = false"
+            class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
+          >
+            <span class="material-symbols-outlined text-[20px]">close</span>
+          </button>
+        </div>
+
+        <div class="p-6 overflow-y-auto space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+                {{ lang === 'ar' ? 'اسم المستخدم' : 'Username' }}
+              </label>
+              <input
+                v-model="addUserForm.username"
+                @change="refreshAddUserScript"
+                type="text"
+                dir="ltr"
+                placeholder="netpulse"
+                class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono text-on-surface"
+              />
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+                {{ lang === 'ar' ? 'كلمة المرور' : 'Password' }}
+              </label>
+              <input
+                v-model="addUserForm.password"
+                @change="refreshAddUserScript"
+                type="text"
+                dir="ltr"
+                placeholder="NetPulse@2026"
+                class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono text-on-surface"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <label class="inline-flex items-center gap-2 text-xs text-on-surface cursor-pointer">
+              <input
+                v-model="addUserForm.hide_from_login"
+                @change="refreshAddUserScript"
+                type="checkbox"
+                class="rounded"
+              />
+              <span>{{ lang === 'ar' ? 'إخفاء الحساب من شاشة تسجيل الدخول' : 'Hide user from Windows login screen' }}</span>
+            </label>
+
+            <button
+              type="button"
+              @click="refreshAddUserScript"
+              class="px-3 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-xs font-semibold text-primary cursor-pointer"
+            >
+              {{ lang === 'ar' ? 'تحديث السكريبت' : 'Update Script' }}
+            </button>
+          </div>
+
+          <div v-if="loadingAddUserScript" class="py-6 text-center text-sm text-on-surface-variant">
+            {{ lang === 'ar' ? 'جاري تجهيز السكريبت...' : 'Generating script...' }}
+          </div>
+          <pre
+            v-else
+            dir="ltr"
+            class="p-4 rounded-xl bg-inverse-surface text-inverse-on-surface font-data-mono text-xs overflow-x-auto max-h-72 leading-relaxed select-all"
+          >{{ addUserScriptText }}</pre>
+        </div>
+
+        <div class="px-6 py-4 border-t border-outline-variant/20 bg-surface-container-low flex items-center justify-end gap-2">
+          <button
+            type="button"
+            @click="copyAddUserScript"
+            :disabled="!addUserScriptText"
+            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-on-surface text-xs font-semibold disabled:opacity-40 cursor-pointer"
+          >
+            <span class="material-symbols-outlined text-[16px]">content_copy</span>
+            <span>{{ lang === 'ar' ? 'نسخ السكريبت' : 'Copy Script' }}</span>
+          </button>
+          <button
+            type="button"
+            @click="downloadAddUserScript"
+            :disabled="!addUserScriptText"
+            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary-container hover:bg-primary text-on-primary text-xs font-semibold disabled:opacity-40 cursor-pointer"
           >
             <span class="material-symbols-outlined text-[16px]">download</span>
             <span>{{ lang === 'ar' ? 'تحميل ملف .bat' : 'Download .bat' }}</span>

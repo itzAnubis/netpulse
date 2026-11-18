@@ -794,6 +794,27 @@ def get_group_setup_script(user: Dict[str, str] = Depends(auth.require_user)) ->
     }
 
 
+@app.get("/api/groups/add-user-script")
+def get_add_user_script(
+    username: str = Query(default="netpulse"),
+    password: str = Query(default="NetPulse@2026"),
+    hide_from_login: bool = Query(default=True),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    try:
+        script = remote_actions.generate_add_user_bat(
+            username=username,
+            password=password,
+            hide_from_login=hide_from_login,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "filename": f"netpulse_add_{username.strip() or 'user'}.bat",
+        "script": script,
+    }
+
+
 @app.post("/api/groups")
 def create_group_endpoint(req: GroupUpsertRequest, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     _validate_group_payload(req)
@@ -897,6 +918,25 @@ def wake_group_endpoint(
         "wol",
         f"Group WoL for '{grp['name']}': sent {res['sent_count']}/{res['total']} packets on UDP/{wol_port}",
         port=wol_port,
+    )
+    return {"group_id": group_id, "group_name": grp["name"], **res}
+
+
+@app.post("/api/groups/{group_id}/sleep")
+async def sleep_group_endpoint(
+    group_id: int,
+    req: GroupWolRequest = GroupWolRequest(),
+    user: Dict[str, str] = Depends(auth.require_admin),
+) -> Dict[str, Any]:
+    grp = db.get_device_group(group_id, include_secrets=True)
+    if not grp:
+        raise HTTPException(status_code=404, detail="PC group not found")
+    members = _filter_group_members(grp, req.macs)
+    res = await remote_actions.sleep_group_members(grp, members)
+    db.log_event(
+        "INFO" if res["failed"] == 0 else "WARNING",
+        "sleep",
+        f"Group Sleep for '{grp['name']}': {res['succeeded']}/{res['total']} PCs entering sleep",
     )
     return {"group_id": group_id, "group_name": grp["name"], **res}
 
