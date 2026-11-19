@@ -473,13 +473,29 @@ def test_pc_groups_crud_dpapi_rbac_and_execution(client, monkeypatch):
 
     async def fake_sleep(ip, user, pw, **kwargs):
         sleep_calls.append((ip, user, pw))
-        return {"ok": True, "message": "OK:sleeping"}
+        return {"ok": True, "message": "OK:sleeping:taskcom"}
 
     monkeypatch.setattr(remote_actions, "sleep_host", fake_sleep)
     slp_res = client.post(f"/api/groups/{gid}/sleep", json={})
     assert slp_res.status_code == 200
     assert slp_res.json()["succeeded"] == 2
     assert {c[:3] for c in sleep_calls} == {
+        ("192.168.1.101", "pc1admin", "Pc1Secret!"),
+        ("192.168.1.102", "labadmin", "LabGroupPassword!"),
+    }
+
+    # Shutdown group endpoint (mock shutdown_host)
+    shutdown_calls = []
+
+    async def fake_shutdown(ip, user, pw, **kwargs):
+        shutdown_calls.append((ip, user, pw))
+        return {"ok": True, "message": "OK:shutting-down"}
+
+    monkeypatch.setattr(remote_actions, "shutdown_host", fake_shutdown)
+    sd_res = client.post(f"/api/groups/{gid}/shutdown", json={})
+    assert sd_res.status_code == 200
+    assert sd_res.json()["succeeded"] == 2
+    assert {c[:3] for c in shutdown_calls} == {
         ("192.168.1.101", "pc1admin", "Pc1Secret!"),
         ("192.168.1.102", "labadmin", "LabGroupPassword!"),
     }
@@ -514,6 +530,7 @@ def test_pc_groups_crud_dpapi_rbac_and_execution(client, monkeypatch):
     assert client.get(f"/api/groups/{gid}/reveal-password").status_code == 403
     assert client.post(f"/api/groups/{gid}/wol", json={}).status_code == 403
     assert client.post(f"/api/groups/{gid}/sleep", json={}).status_code == 403
+    assert client.post(f"/api/groups/{gid}/shutdown", json={}).status_code == 403
     assert client.post(f"/api/groups/{gid}/launch-browser", json={}).status_code == 403
     assert client.post(f"/api/groups/{gid}/wake-and-launch", json={}).status_code == 403
     assert client.post(

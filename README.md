@@ -2,9 +2,19 @@
 
 Windows-only **FastAPI + Vue 3** dashboard for LAN inventory, DPAPI-encrypted remote credentials, passive discovery (mDNS/SSDP/rDNS/SNMP), background monitoring, event-driven alerting, port baseline drift, and Windows Firewall access control / rogue-device quarantine.
 
+## Project Layout
+
+- `backend/` — FastAPI app, SQLite layer, DPAPI crypto, scanner, discovery, monitor, alerts, firewall, remote orchestration.
+- `frontend/` — Vue 3 + Vite + Tailwind CSS UI (`frontend/dist/` served by the backend).
+- `scripts/` — Windows launchers (`start_netpulse.bat`, `run_server.vbs`, `run_server_admin.vbs`).
+- `docs/` — Operator guides (e.g., `docs/LAB_PC_SETUP_GUIDE.md`) and archived planning notes.
+- `data/` — Bundled offline IEEE OUI dataset (`oui.csv.gz`).
+- `tests/` — Pytest backend & API test suite.
+- `api.py` — Thin root shim so `python -m uvicorn api:app` works directly.
+
 ## Architecture
 
-- **Backend (`api.py`)**: FastAPI REST + SSE (`/api/stream/events`), serving built Vue assets from `frontend/dist/`.
+- **Backend (`backend/api.py`)**: FastAPI REST + SSE (`/api/stream/events`), serving built Vue assets from `frontend/dist/`.
 - **Authentication (`auth.py`)**: Offline-only PBKDF2-HMAC-SHA256 in SQLite `users`, HttpOnly `SameSite=Strict` session cookies in `sessions`, `admin`/`viewer` roles, per-IP throttling, and account lockout (`login_attempts`). First run prompts to create the initial admin account.
 - **Credential Encryption (`crypto.py`)**: Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, current-user scope, `dpapi:v1:...` prefix) encrypts `devices.remote_password` at rest.
 - **Database (`db.py`)**: SQLite (`devices_cache.db`, WAL mode + `busy_timeout=10000`).
@@ -26,10 +36,10 @@ npm --prefix frontend run build
 python -m uvicorn api:app --host 0.0.0.0 --port 8000
 ```
 
-Portable launchers (set optional `NETPULSE_PYTHON` env var to override `python` on `PATH`):
-- `start_netpulse.bat` — dev mode (backend + Vite dev server)
-- `run_server.vbs` — silent background server
-- `run_server_admin.vbs` — elevated server for live Windows Firewall control
+Portable launchers in `scripts/` (set optional `NETPULSE_PYTHON` env var to override `python` on `PATH`):
+- `scripts/start_netpulse.bat` — dev mode (backend + Vite dev server)
+- `scripts/run_server.vbs` — silent background server
+- `scripts/run_server_admin.vbs` — elevated server for live Windows Firewall control
 
 ### Optional HTTPS / Windows Service
 For TLS on the LAN, pass `--ssl-keyfile` and `--ssl-certfile` to `uvicorn`:

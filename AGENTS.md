@@ -2,18 +2,12 @@
 
 ## What this is
 Windows-only **FastAPI + Vue 3** dashboard for LAN inventory, DPAPI-encrypted credentials, local service monitoring, passive mDNS/SSDP discovery, alerting, and Windows Firewall access control / quarantine.
-- `api.py` = FastAPI app, auth/user/device/policy/export/alerts/analytics/discovery/SSE routes, lifespan startup/shutdown.
-- `auth.py` = Offline PBKDF2-HMAC-SHA256 auth, `sessions` table, HttpOnly `SameSite=Strict` cookie, `require_user` / `require_admin`.
-- `crypto.py` = Windows DPAPI (`dpapi:v1:...`) encryption for `devices.remote_password` at rest.
-- `db.py` = SQLite layer (`devices_cache.db`, WAL + `busy_timeout=10000`, inline migrations in `init_db()`).
-- `scanner.py` = Ping/ARP/nbtstat/port audit/WOL; `sessions.py` = PowerShell `Get-NetTCPConnection`.
-- `proximity.py` = Latency sweep + distance matrix + clustering + topology graph.
-- `discovery.py` = Stdlib-only mDNS, SSDP/UPnP, rDNS, optional SNMP v2c `sysName`.
-- `monitor.py` = Single background scheduler thread (`scan_lock` shared with `/api/scan`, `monitor_heartbeat`).
-- `alerts.py` = Deduplicated alerting with ack/snooze; `quarantine.py` = Opt-in rogue-device quarantine (dry-run default on).
-- `access_control.py` = Windows Firewall `NetInv` rules + `classify_policy_drift()`; `exporter.py` = Word/Excel reports.
-- `oui.py` = Offline MAC vendor lookup (`data/oui.csv.gz` → `oui_cache`); `config.py` / `utils.py`.
-- `frontend/` = Vue 3 + Vite + Tailwind CSS (`frontend/dist/` served by `api.py`).
+- `api.py` = Root entrypoint shim delegating to `backend/api.py` (keeps `uvicorn api:app` working).
+- `backend/` = Python backend modules (`api.py`, `auth.py`, `crypto.py`, `db.py`, `scanner.py`, `sessions.py`, `proximity.py`, `discovery.py`, `monitor.py`, `alerts.py`, `quarantine.py`, `access_control.py`, `exporter.py`, `remote_actions.py`, `oui.py`, `config.py`, `utils.py`).
+- `frontend/` = Vue 3 + Vite + Tailwind CSS (`frontend/dist/` served by `backend/api.py`).
+- `scripts/` = Portable Windows launchers (`start_netpulse.bat`, `run_server.vbs`, `run_server_admin.vbs`).
+- `docs/` = Guides (`LAB_PC_SETUP_GUIDE.md`) and `docs/archive/`.
+- `data/` = Offline MAC vendor dataset (`data/oui.csv.gz` → `oui_cache`).
 
 ## Run / verify
 - Backend + built UI: `python -m uvicorn api:app --host 0.0.0.0 --port 8000`

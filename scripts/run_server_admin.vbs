@@ -2,7 +2,7 @@
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set WshShell = CreateObject("WScript.Shell")
 Set Shell = CreateObject("Shell.Application")
-scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
+scriptDir = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName))
 pyExe = WshShell.ExpandEnvironmentStrings("%NETPULSE_PYTHON%")
 If pyExe = "%NETPULSE_PYTHON%" Or pyExe = "" Then pyExe = "python"
 Shell.ShellExecute pyExe, _

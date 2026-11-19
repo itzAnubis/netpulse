@@ -1,7 +1,7 @@
 from pathlib import Path
 
 # Base Paths
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 DB_FILE = BASE_DIR / "devices_cache.db"
 OUI_FILE = BASE_DIR / "data" / "oui.csv.gz"
 

@@ -492,15 +492,98 @@ try {
 
 $sleepScript = {
     $ErrorActionPreference = 'Stop'
-    $cmd = 'Start-Sleep -Seconds 2; Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState(''Suspend'', $false, $false)'
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', $cmd) -WindowStyle Hidden
-    Write-Output 'OK:sleeping'
+    $taskName = 'NetPulseSleepOnce'
+
+    # Inner payload runs detached as SYSTEM (escapes WinRM Job Object kill-on-close)
+    $innerPs = @'
+Start-Sleep -Seconds 2
+try { schtasks.exe /Delete /TN "NetPulseSleepOnce" /F 2>$null | Out-Null } catch {}
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public static class NpPower {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct TokPriv1Luid { public int Count; public long Luid; public int Attr; }
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr h, int acc, ref IntPtr phtok);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool LookupPrivilegeValue(string host, string name, ref long pluid);
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr htok, bool disall, ref TokPriv1Luid newst, int len, IntPtr prev, IntPtr relen);
+    [DllImport("powrprof.dll", SetLastError = true)]
+    static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+    public static bool SleepNow() {
+        IntPtr htok = IntPtr.Zero;
+        if (OpenProcessToken(GetCurrentProcess(), 0x28, ref htok)) {
+            TokPriv1Luid tp = new TokPriv1Luid { Count = 1, Luid = 0, Attr = 2 };
+            if (LookupPrivilegeValue(null, "SeShutdownPrivilege", ref tp.Luid)) {
+                AdjustTokenPrivileges(htok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+        return SetSuspendState(false, true, false);
+    }
+}
+"@
+try {
+    Add-Type -TypeDefinition $code -ErrorAction Stop
+    $ok = [NpPower]::SleepNow()
+    if (-not $ok) {
+        Start-Process -FilePath 'rundll32.exe' -ArgumentList 'powrprof.dll,SetSuspendState 0,1,0' -WindowStyle Hidden
+    }
+} catch {
+    Start-Process -FilePath 'rundll32.exe' -ArgumentList 'powrprof.dll,SetSuspendState 0,1,0' -WindowStyle Hidden
+}
+'@
+    $innerB64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($innerPs))
+    $psArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $innerB64"
+
+    # Method 1: Task Scheduler COM API as SYSTEM (detached from WinRM job object, Win7 + Win10)
+    try {
+        $svc = New-Object -ComObject Schedule.Service
+        $svc.Connect()
+        $root = $svc.GetFolder('\')
+        try { $root.DeleteTask($taskName, 0) } catch {}
+        $td = $svc.NewTask(0)
+        $td.Principal.UserId = 'SYSTEM'
+        $td.Principal.LogonType = 5
+        $td.Principal.RunLevel = 1
+        $td.Settings.Enabled = $true
+        $td.Settings.AllowDemandStart = $true
+        $td.Settings.DisallowStartIfOnBatteries = $false
+        $td.Settings.StopIfGoingOnBatteries = $false
+        $td.Settings.Hidden = $true
+        $act = $td.Actions.Create(0)
+        $act.Path = 'powershell.exe'
+        $act.Arguments = $psArgs
+        $regTask = $root.RegisterTaskDefinition($taskName, $td, 6, 'SYSTEM', $null, 5)
+        $regTask.Run($null) | Out-Null
+        Write-Output 'OK:sleeping:taskcom'
+        return
+    } catch {}
+
+    # Method 2: schtasks.exe fallback
+    try {
+        schtasks.exe /Create /TN $taskName /SC ONCE /ST 23:59 /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe $psArgs" 2>$null | Out-Null
+        schtasks.exe /Run /TN $taskName 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Output 'OK:sleeping:schtasks'
+            return
+        }
+    } catch {}
+
+    Write-Output 'REMOTE_ERR:Failed to schedule detached sleep task on target PC'
 }
 
 try {
-    $sessOpt = New-PSSessionOption -OpenTimeout 8000 -CancelTimeout 5000 -OperationTimeout 10000
+    $sessOpt = New-PSSessionOption -OpenTimeout 8000 -CancelTimeout 5000 -OperationTimeout 12000
     $out = Invoke-Command -ComputerName $targetIp -Credential $cred -SessionOption $sessOpt -ScriptBlock $sleepScript
     $line = ($out | Out-String).Trim()
+    if ($line -match 'REMOTE_ERR:(.*)') {
+        Write-Output ("ERR:" + $Matches[1].Trim())
+        exit 1
+    }
     if ($line -match 'OK:') {
         Write-Output $line
         exit 0
@@ -532,6 +615,100 @@ try {
 """
 
 _REMOTE_SLEEP_PS_B64 = base64.b64encode(_REMOTE_SLEEP_PS.encode("utf-16le")).decode("ascii")
+
+_REMOTE_SHUTDOWN_PS = r"""
+$ErrorActionPreference = 'Stop'
+$targetIp = $env:NP_TARGET_IP
+$rawUser = $env:NP_USER
+$rawPass = $env:NP_PASS
+
+if (-not $targetIp -or -not $rawUser -or -not $rawPass) {
+    Write-Output "ERR:Missing target IP or credentials"
+    exit 1
+}
+
+$fullUser = if ($rawUser -match '\\|@') { $rawUser } else { "$targetIp\$rawUser" }
+$secPass = ConvertTo-SecureString $rawPass -AsPlainText -Force
+$cred = New-Object System.Management.Automation.PSCredential($fullUser, $secPass)
+
+try {
+    $winrmSvc = Get-Service -Name WinRM -ErrorAction SilentlyContinue
+    if ($winrmSvc -and $winrmSvc.Status -ne 'Running') {
+        Start-Service -Name WinRM -ErrorAction SilentlyContinue
+    }
+    $th = (Get-Item WSMan:\localhost\Client\TrustedHosts -ErrorAction SilentlyContinue).Value
+    if ($th -ne '*') {
+        Set-Item WSMan:\localhost\Client\TrustedHosts -Value '*' -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+
+$shutdownScript = {
+    $ErrorActionPreference = 'SilentlyContinue'
+    # shutdown.exe registers directly with wininit.exe (survives WinRM session close)
+    $p = Start-Process -FilePath 'shutdown.exe' -ArgumentList '/s /f /t 3 /c "NetPulse remote shutdown"' -Wait -PassThru -WindowStyle Hidden
+    if ($p -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 1190)) {
+        Write-Output 'OK:shutting-down'
+        return
+    }
+    # Fallback: WMI Win32_OperatingSystem.Win32Shutdown(5) = Forced Shutdown (1 + 4)
+    try {
+        $os = Get-WmiObject -Class Win32_OperatingSystem -EnableAllPrivileges
+        $r = $os.Win32Shutdown(5)
+        if ($r -and $r.ReturnValue -eq 0) {
+            Write-Output 'OK:shutting-down:wmi-os'
+            return
+        }
+    } catch {}
+    $code = if ($p) { $p.ExitCode } else { 'unknown' }
+    Write-Output "REMOTE_ERR:shutdown.exe exited with code $code"
+}
+
+try {
+    $sessOpt = New-PSSessionOption -OpenTimeout 8000 -CancelTimeout 5000 -OperationTimeout 12000
+    $out = Invoke-Command -ComputerName $targetIp -Credential $cred -SessionOption $sessOpt -ScriptBlock $shutdownScript
+    $line = ($out | Out-String).Trim()
+    if ($line -match 'REMOTE_ERR:(.*)') {
+        Write-Output ("ERR:" + $Matches[1].Trim())
+        exit 1
+    }
+    if ($line -match 'OK:') {
+        Write-Output $line
+        exit 0
+    }
+    throw "Unexpected empty response from remote WinRM command"
+} catch {
+    $winrmErr = $_.Exception.Message
+    try {
+        # Direct WMI OS forced shutdown (1 + 4 = 5)
+        $os = Get-WmiObject -Class Win32_OperatingSystem -ComputerName $targetIp -Credential $cred -EnableAllPrivileges -ErrorAction Stop
+        $r = $os.Win32Shutdown(5)
+        if ($r -and $r.ReturnValue -eq 0) {
+            Write-Output "OK:wmi-shutting-down"
+            exit 0
+        }
+    } catch {}
+    try {
+        $wmiRes = Invoke-WmiMethod -ComputerName $targetIp -Credential $cred -Class Win32_Process -Name Create -ArgumentList 'shutdown.exe /s /f /t 3' -ErrorAction Stop
+        if ($wmiRes -and $wmiRes.ReturnValue -eq 0) {
+            Write-Output "OK:wmi-proc-shutting-down"
+            exit 0
+        }
+        $rv = if ($wmiRes) { $wmiRes.ReturnValue } else { "null" }
+        Write-Output "ERR:WinRM failed ($winrmErr); WMI returned code $rv"
+        exit 1
+    } catch {
+        $wmiErr = $_.Exception.Message
+        if ($winrmErr -match 'TrustedHosts') {
+            Write-Output "ERR:Local PC WinRM TrustedHosts is not set. Run as Administrator on this dashboard PC: Set-Item WSMan:\localhost\Client\TrustedHosts -Value * -Force. Details: $winrmErr"
+        } else {
+            Write-Output "ERR:WinRM failed ($winrmErr); WMI fallback failed ($wmiErr)"
+        }
+        exit 1
+    }
+}
+"""
+
+_REMOTE_SHUTDOWN_PS_B64 = base64.b64encode(_REMOTE_SHUTDOWN_PS.encode("utf-16le")).decode("ascii")
 
 
 async def _run_encoded_ps(b64_script: str, env: Dict[str, str], timeout_sec: float) -> Dict[str, Any]:
@@ -707,6 +884,91 @@ async def sleep_group_members(
         }
 
     results = list(await asyncio.gather(*(_sleep_member(m) for m in members)))
+    succeeded = sum(1 for r in results if r["ok"])
+    return {
+        "ok": succeeded == len(results) and len(results) > 0,
+        "total": len(results),
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "results": results,
+    }
+
+
+async def shutdown_host(
+    ip_address: str,
+    username: str,
+    password: str,
+    *,
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    """Shuts down a remote Windows PC over WinRM (with WMI fallback)."""
+    clean_ip = str(ip_address or "").strip()
+    if not clean_ip:
+        return {"ok": False, "message": "No IP address available"}
+    try:
+        ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return {"ok": False, "message": "Invalid target IP address"}
+    if not username or not password:
+        return {"ok": False, "message": "Missing remote credentials"}
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "NP_TARGET_IP": clean_ip,
+            "NP_USER": username,
+            "NP_PASS": password,
+        }
+    )
+    return await _run_encoded_ps(_REMOTE_SHUTDOWN_PS_B64, env, timeout_sec)
+
+
+async def shutdown_group_members(
+    group: Dict[str, Any],
+    members: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Concurrently shuts down all target PCs in a group."""
+
+    async def _shutdown_member(member: Dict[str, Any]) -> Dict[str, Any]:
+        mac = normalize_mac(str(member.get("mac_address") or ""))
+        ip = str(member.get("current_ip") or "").strip()
+        name = _member_display_name(member)
+
+        if not ip:
+            return {
+                "mac_address": mac,
+                "ip_address": "",
+                "name": name,
+                "ok": False,
+                "stage": "no_ip",
+                "credential_source": "none",
+                "message": "No known IP address for this PC",
+            }
+
+        user, pw, cred_src = resolve_member_credentials(member, group)
+        if not user or not pw:
+            return {
+                "mac_address": mac,
+                "ip_address": ip,
+                "name": name,
+                "ok": False,
+                "stage": "missing_credentials",
+                "credential_source": "none",
+                "message": "No device or group Windows credentials configured",
+            }
+
+        res = await shutdown_host(ip, user, pw)
+        return {
+            "mac_address": mac,
+            "ip_address": ip,
+            "name": name,
+            "ok": bool(res.get("ok")),
+            "stage": "shutting_down" if res.get("ok") else "shutdown_failed",
+            "credential_source": cred_src,
+            "message": str(res.get("message") or ""),
+        }
+
+    results = list(await asyncio.gather(*(_shutdown_member(m) for m in members)))
     succeeded = sum(1 for r in results if r["ok"])
     return {
         "ok": succeeded == len(results) and len(results) > 0,

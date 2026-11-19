@@ -362,6 +362,7 @@ async function runGroupAction(group, mode, overridePayload = {}, macsOverride = 
   const isWakeAndLaunch = mode === 'wake-and-launch'
   const isWolOnly = mode === 'wol'
   const isSleep = mode === 'sleep'
+  const isShutdown = mode === 'shutdown'
 
   if (isSleep) {
     const confirmMsg =
@@ -371,23 +372,35 @@ async function runGroupAction(group, mode, overridePayload = {}, macsOverride = 
     if (!window.confirm(confirmMsg)) return
   }
 
+  if (isShutdown) {
+    const confirmMsg =
+      lang.value === 'ar'
+        ? `هل تريد إيقاف تشغيل جميع أجهزة "${group.name}" (Shutdown)؟`
+        : `Shut down all PCs in "${group.name}"?`
+    if (!window.confirm(confirmMsg)) return
+  }
+
   execTitle.value = isWolOnly
     ? `${lang.value === 'ar' ? 'إيقاظ المجموعة (WoL)' : 'Wake Group (WoL)'} · ${group.name}`
     : isSleep
       ? `${lang.value === 'ar' ? 'وضع السكون للمجموعة (Sleep)' : 'Sleep Group'} · ${group.name}`
-      : isWakeAndLaunch
-        ? `${lang.value === 'ar' ? 'إيقاظ وتشغيل المتصفح' : 'Wake & Launch Browser'} · ${group.name}`
-        : `${lang.value === 'ar' ? 'تشغيل المتصفح عن بُعد' : 'Open Remote Browser'} · ${group.name}`
+      : isShutdown
+        ? `${lang.value === 'ar' ? 'إيقاف تشغيل المجموعة (Shutdown)' : 'Shutdown Group'} · ${group.name}`
+        : isWakeAndLaunch
+          ? `${lang.value === 'ar' ? 'إيقاظ وتشغيل المتصفح' : 'Wake & Launch Browser'} · ${group.name}`
+          : `${lang.value === 'ar' ? 'تشغيل المتصفح عن بُعد' : 'Open Remote Browser'} · ${group.name}`
 
   execSubtitle.value = isWolOnly
     ? (lang.value === 'ar' ? 'جاري إرسال حزم Wake-on-LAN إلى أجهزة المجموعة...' : 'Sending Wake-on-LAN magic packets...')
     : isSleep
       ? (lang.value === 'ar' ? 'جاري إرسال أمر السكون (Sleep) إلى أجهزة المجموعة عبر WinRM...' : 'Sending S3 Sleep command to target PCs via WinRM...')
-      : isWakeAndLaunch
-        ? (lang.value === 'ar'
-            ? 'جاري إيقاظ الأجهزة وانتظار استجابة كل جهاز على حدة ثم تشغيل المتصفح...'
-            : 'Waking PCs and polling ping independently per PC before launching browser...')
-        : (lang.value === 'ar' ? 'جاري الاتصال بالأجهزة عبر WinRM لتشغيل المتصفح...' : 'Connecting via WinRM to launch browser on target PCs...')
+      : isShutdown
+        ? (lang.value === 'ar' ? 'جاري إرسال أمر إيقاف التشغيل (Shutdown) إلى أجهزة المجموعة عبر WinRM...' : 'Sending Shutdown command to target PCs via WinRM...')
+        : isWakeAndLaunch
+          ? (lang.value === 'ar'
+              ? 'جاري إيقاظ الأجهزة وانتظار استجابة كل جهاز على حدة ثم تشغيل المتصفح...'
+              : 'Waking PCs and polling ping independently per PC before launching browser...')
+          : (lang.value === 'ar' ? 'جاري الاتصال بالأجهزة عبر WinRM لتشغيل المتصفح...' : 'Connecting via WinRM to launch browser on target PCs...')
 
   execResult.value = null
   execRunning.value = true
@@ -613,6 +626,12 @@ function stageBadge(resRow) {
     if (resRow.stage === 'sleeping') {
       return {
         label: lang.value === 'ar' ? 'تم وضع السكون' : 'Sleeping',
+        cls: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30',
+      }
+    }
+    if (resRow.stage === 'shutting_down') {
+      return {
+        label: lang.value === 'ar' ? 'جاري إيقاف التشغيل' : 'Shutting Down',
         cls: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30',
       }
     }
@@ -943,6 +962,16 @@ onUnmounted(stopExecTimer)
           >
             <span class="material-symbols-outlined text-[16px] text-amber-600">bedtime</span>
             <span>{{ lang === 'ar' ? 'سكون الكل' : 'Sleep All' }}</span>
+          </button>
+
+          <button
+            type="button"
+            :disabled="!g.total_count"
+            @click="runGroupAction(g, 'shutdown')"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-error/10 hover:bg-error/20 text-error text-xs font-semibold disabled:opacity-40 transition-colors cursor-pointer"
+          >
+            <span class="material-symbols-outlined text-[16px]">power_off</span>
+            <span>{{ lang === 'ar' ? 'إيقاف الكل' : 'Shutdown All' }}</span>
           </button>
 
           <button
