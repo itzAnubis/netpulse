@@ -82,6 +82,32 @@ const { isRtl } = useI18n()
             }}
           </p>
         </div>
+
+        <div class="p-space-md rounded-xl bg-surface-container-low space-y-1">
+          <div class="font-label-md text-label-md text-primary font-semibold">
+            {{ isRtl ? 'مجموعات الأجهزة والمعامل' : 'PC Groups & Labs' }}
+          </div>
+          <p class="font-body-sm text-body-sm text-on-surface-variant">
+            {{
+              isRtl
+                ? 'تنظيم أجهزة المعامل في مجموعات، تشغيل جماعي (Wake-on-LAN)، وضع السكون، فتح المتصفح عن بُعد عبر WinRM، وتوليد سكريبتات التجهيز.'
+                : 'Organize lab PCs into groups, trigger bulk Wake-on-LAN, remote Sleep, WinRM browser launches, and generate Windows setup scripts.'
+            }}
+          </p>
+        </div>
+
+        <div class="p-space-md rounded-xl bg-surface-container-low space-y-1">
+          <div class="font-label-md text-label-md text-primary font-semibold">
+            {{ isRtl ? 'التحكم بالوصول والتنبيهات والتحليلات' : 'Access Control, Alerts & Analytics' }}
+          </div>
+          <p class="font-body-sm text-body-sm text-on-surface-variant">
+            {{
+              isRtl
+                ? 'إدارة قواعد جدار حماية ويندوز (NetInv)، متابعة التنبيهات وتأجيلها، مراقبة تغيّر عناوين IP والتذبذب، والبحث السريع عبر Ctrl+K.'
+                : 'Manage Windows Firewall (NetInv) policies & drift reconciliation, acknowledge/snooze alerts, inspect IP churn & flapping, and use Ctrl+K for instant search.'
+            }}
+          </p>
+        </div>
       </div>
     </section>
 

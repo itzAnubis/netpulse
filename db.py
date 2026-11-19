@@ -1,9 +1,10 @@
+from contextlib import contextmanager
 import gc
 import sqlite3
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 import ipaddress
 import pandas as pd
 from config import BASE_DIR, DB_FILE
@@ -37,6 +38,20 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def db_conn() -> Iterator[sqlite3.Connection]:
+    """Context manager that commits on success, rolls back on error, and always closes."""
+    conn = get_connection()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def wal_checkpoint() -> None:
     try:
         conn = get_connection()
@@ -50,7 +65,7 @@ def wal_checkpoint() -> None:
 
 def init_db() -> None:
     """Initializes tables for devices, users, services, policies, and audit events."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
 
@@ -339,7 +354,7 @@ def init_db() -> None:
     # Load the bundled IEEE OUI database once (no internet access).
     load_oui_csv()
 
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         # Auto-populate vendor for existing devices if missing
         cursor.execute(
@@ -385,7 +400,7 @@ def upsert_devices(active_records: List[Dict[str, str]], scanned_subnet_hosts: S
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     active_macs = set()
 
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
 
         for dev in active_records:
@@ -421,9 +436,18 @@ def upsert_devices(active_records: List[Dict[str, str]], scanned_subnet_hosts: S
 
         # Check offline status: find devices whose latest IP was in the scanned subnet but were not active now
         cursor.execute("""
-            SELECT d.mac_address, di.ip_address
+            SELECT d.mac_address, latest_ip.ip_address
             FROM devices d
-            JOIN device_ips di ON d.mac_address = di.mac_address
+            JOIN (
+                SELECT di.mac_address, di.ip_address
+                FROM device_ips di
+                INNER JOIN (
+                    SELECT mac_address, MAX(last_seen) AS max_seen
+                    FROM device_ips
+                    GROUP BY mac_address
+                ) m ON di.mac_address = m.mac_address AND di.last_seen = m.max_seen
+                GROUP BY di.mac_address
+            ) latest_ip ON d.mac_address = latest_ip.mac_address
             WHERE d.status = 'Online'
         """)
         online_entries = cursor.fetchall()
@@ -446,7 +470,7 @@ def compute_scan_diff(active_records: List[Dict[str, str]], scanned_subnet_hosts
       - hostname_changed: [(mac, old_name, new_name)]
     """
     scanned = set(scanned_subnet_hosts or [])
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         rows = conn.execute(
             """
             SELECT d.mac_address, COALESCE(d.hostname, ''), d.status,
@@ -504,7 +528,7 @@ def record_device_status_history(retention_days: int = 90) -> None:
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cutoff = (datetime.now() - timedelta(days=retention_days)).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -530,7 +554,7 @@ def record_device_status_history(retention_days: int = 90) -> None:
 def get_status_history(mac: str, limit: int = 30) -> pd.DataFrame:
     """Most recent status snapshots for one device, newest first."""
     clean_mac = normalize_mac(mac)
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             "SELECT ts, status, ip_address FROM device_status_history "
             "WHERE mac_address = ? ORDER BY ts DESC LIMIT ?",
@@ -551,7 +575,7 @@ def backup_database(backup_dir: Optional[Path] = None) -> Optional[Path]:
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / f"devices_cache_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-        with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        with db_conn() as conn:
             conn.execute("VACUUM INTO ?", (str(target),))
         return target
     except Exception:
@@ -619,7 +643,7 @@ def restore_database(backup_path: Path) -> Tuple[bool, str]:
 def prune_events(days: int = 90) -> int:
     """Deletes audit events older than the given number of days."""
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
         deleted = cursor.rowcount
@@ -650,10 +674,20 @@ def import_devices_from_df(df: pd.DataFrame) -> Tuple[int, int]:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     imported = 0
     skipped = 0
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
+        def _clean_cell(val: Any) -> str:
+            if val is None:
+                return ""
+            try:
+                if pd.isna(val):
+                    return ""
+            except Exception:
+                pass
+            return str(val).strip()
+
         for _, row in df.iterrows():
-            mac = normalize_mac(str(row.get("mac_address", "") or "")).strip()
+            mac = normalize_mac(_clean_cell(row.get("mac_address", ""))).strip()
             parts = mac.split("-")
             valid_mac = (
                 len(parts) == 6
@@ -663,13 +697,24 @@ def import_devices_from_df(df: pd.DataFrame) -> Tuple[int, int]:
                 skipped += 1
                 continue
             values = {
-                field: str(row.get(field, "") or "") for field in _IMPORTABLE_FIELDS
+                field: _clean_cell(row.get(field, "")) for field in _IMPORTABLE_FIELDS
             }
-            status = str(row.get("status", "") or "Offline").strip() or "Offline"
+            raw_pw = values["remote_password"]
+            # Preserve existing stored password if CSV has blank or redacted placeholder
+            is_redacted_pw = not raw_pw or set(raw_pw) <= {"•", "*"}
+            if is_redacted_pw:
+                existing_pw_row = cursor.execute(
+                    "SELECT remote_password FROM devices WHERE mac_address = ?", (mac,)
+                ).fetchone()
+                stored_pw = str(existing_pw_row[0] or "") if existing_pw_row else ""
+            else:
+                stored_pw = encrypt_secret(raw_pw)
+
+            status = _clean_cell(row.get("status", "")) or "Offline"
             if status not in ("Online", "Offline"):
                 status = "Offline"
-            first_seen = str(row.get("first_seen", "") or now_str) or now_str
-            last_seen = str(row.get("last_seen", "") or first_seen) or first_seen
+            first_seen = _clean_cell(row.get("first_seen", "")) or now_str
+            last_seen = _clean_cell(row.get("last_seen", "")) or first_seen
             cursor.execute(
                 """
                 INSERT INTO devices
@@ -690,7 +735,7 @@ def import_devices_from_df(df: pd.DataFrame) -> Tuple[int, int]:
                 """,
                 (
                     mac, values["hostname"], values["vendor"], values["custom_name"],
-                    values["remote_user"], values["remote_password"], values["notes"],
+                    values["remote_user"], stored_pw, values["notes"],
                     values["tags"], status, first_seen, last_seen,
                 ),
             )
@@ -702,7 +747,7 @@ def import_devices_from_df(df: pd.DataFrame) -> Tuple[int, int]:
 def confirm_device(mac: str) -> None:
     """Marks a device as human-confirmed (no longer 'unrecognized')."""
     clean_mac = normalize_mac(mac)
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         conn.execute("UPDATE devices SET confirmed = 1 WHERE mac_address = ?", (clean_mac,))
         conn.commit()
 
@@ -733,7 +778,7 @@ def save_latency_samples(rows: List[Dict[str, object]]) -> int:
         )
     if not clean_rows:
         return 0
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.executemany(
             "INSERT OR REPLACE INTO latency_samples "
             "(mac_address, ts, ip_address, rtt_median, rtt_min, rtt_max, jitter, hops, replies) "
@@ -746,7 +791,7 @@ def save_latency_samples(rows: List[Dict[str, object]]) -> int:
 
 def get_latest_latency_snapshot() -> pd.DataFrame:
     """Most recent latency sample per device (mac, ip, metrics, sample time)."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             """
             SELECT l.mac_address, l.ip_address, l.ts, l.rtt_median, l.rtt_min,
@@ -765,7 +810,7 @@ def get_latest_latency_snapshot() -> pd.DataFrame:
 def get_latency_history(mac: str, limit: int = 30) -> pd.DataFrame:
     """Recent latency samples for one device, newest first."""
     clean_mac = normalize_mac(mac)
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             "SELECT ts, rtt_median, jitter, hops FROM latency_samples "
             "WHERE mac_address = ? ORDER BY ts DESC LIMIT ?",
@@ -776,7 +821,7 @@ def get_latency_history(mac: str, limit: int = 30) -> pd.DataFrame:
 
 def get_unconfirmed_devices() -> pd.DataFrame:
     """Devices never confirmed by a human and lacking a custom display name."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         query = """
             SELECT d.mac_address,
                    COALESCE(latest_ip.ip_address, '') AS current_ip,
@@ -807,7 +852,7 @@ def save_free_ips(free_records: List[Tuple[str, str]], target_subnets: List[str]
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         for sub in target_subnets:
             clean_sub = sub.strip()
@@ -825,7 +870,7 @@ def save_free_ips(free_records: List[Tuple[str, str]], target_subnets: List[str]
 
 
 def get_cached_free_ips(subnet_filter: Optional[str] = None) -> pd.DataFrame:
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         if subnet_filter and subnet_filter != "All Subnets":
             df = pd.read_sql_query(
                 "SELECT ip_address, subnet, last_checked FROM free_ips WHERE subnet = ? ORDER BY ip_address ASC",
@@ -859,7 +904,7 @@ def update_device_credentials(
     clean_mac = normalize_mac(mac)
     enc_password = encrypt_secret(remote_password) if remote_password else ""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute(
             "SELECT remote_password FROM devices WHERE mac_address = ?", (clean_mac,)
         ).fetchone()
@@ -901,7 +946,7 @@ def update_device_credentials(
 def get_setting(key: str, default: Optional[str] = None) -> str:
     """Returns a stored setting as a string, falling back to the default."""
     fallback = DEFAULT_SETTINGS.get(key, "") if default is None else str(default)
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     if row and row[0] is not None and str(row[0]).strip() != "":
         return str(row[0])
@@ -917,7 +962,7 @@ def get_setting_int(key: str, default: int) -> int:
 
 
 def set_setting(key: str, value: object) -> None:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -935,7 +980,7 @@ def get_device_detail(mac: str) -> Optional[Dict[str, object]]:
     50 most recent audit events mentioning its MAC. None if the MAC is unknown.
     """
     clean_mac = normalize_mac(mac)
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute(
             """
             SELECT mac_address, hostname, vendor, custom_name, remote_user,
@@ -978,7 +1023,7 @@ def get_device_detail(mac: str) -> Optional[Dict[str, object]]:
 def update_device_tags(mac: str, tags: str) -> None:
     """Replaces the tag list of a single device (comma/space separated)."""
     clean_mac = normalize_mac(mac)
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         conn.execute("UPDATE devices SET tags = ? WHERE mac_address = ?", (tags, clean_mac))
         conn.commit()
 
@@ -990,7 +1035,7 @@ def append_device_tags(mac_list: List[str], tags: str) -> int:
         return 0
     new_tags = [t.strip().lower() for t in tags.replace(",", " ").split() if t.strip()]
     updated = 0
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         for mac in clean_macs:
             row = cursor.execute(
@@ -1013,7 +1058,7 @@ def delete_devices(mac_list: List[str]) -> int:
     if not mac_list:
         return 0
     clean_macs = [normalize_mac(m) for m in mac_list]
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
         placeholders = ",".join("?" for _ in clean_macs)
@@ -1028,7 +1073,7 @@ def delete_devices(mac_list: List[str]) -> int:
 def prune_offline_devices(days: int = 30) -> int:
     """Deletes devices that have been offline for more than X days."""
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT mac_address FROM devices WHERE status = 'Offline' AND last_seen < ?", (cutoff,))
         macs_to_delete = [r[0] for r in cursor.fetchall()]
@@ -1038,25 +1083,34 @@ def prune_offline_devices(days: int = 30) -> int:
 
 
 def detect_ip_conflicts() -> pd.DataFrame:
-    """Detects if multiple MAC addresses are claiming the same IP address."""
-    with sqlite3.connect(DB_FILE) as conn:
+    """Detects if multiple Online MAC addresses currently hold the same latest IP address."""
+    with db_conn() as conn:
         query = """
-            SELECT 
-                di.ip_address,
+            SELECT
+                latest_ip.ip_address,
                 GROUP_CONCAT(DISTINCT d.mac_address) AS conflicting_macs,
                 GROUP_CONCAT(DISTINCT COALESCE(NULLIF(d.custom_name,''), d.hostname)) AS device_names,
-                COUNT(DISTINCT di.mac_address) AS mac_count
-            FROM device_ips di
-            JOIN devices d ON d.mac_address = di.mac_address
+                COUNT(DISTINCT latest_ip.mac_address) AS mac_count
+            FROM (
+                SELECT di.mac_address, di.ip_address
+                FROM device_ips di
+                INNER JOIN (
+                    SELECT mac_address, MAX(last_seen) AS max_seen
+                    FROM device_ips
+                    GROUP BY mac_address
+                ) m ON di.mac_address = m.mac_address AND di.last_seen = m.max_seen
+                GROUP BY di.mac_address
+            ) latest_ip
+            JOIN devices d ON d.mac_address = latest_ip.mac_address
             WHERE d.status = 'Online'
-            GROUP BY di.ip_address
+            GROUP BY latest_ip.ip_address
             HAVING mac_count > 1
         """
         return pd.read_sql_query(query, conn)
 
 
-def get_all_devices() -> pd.DataFrame:
-    with sqlite3.connect(DB_FILE) as conn:
+def get_all_devices(include_secrets: bool = False) -> pd.DataFrame:
+    with db_conn() as conn:
         query = """
             SELECT 
                 d.mac_address,
@@ -1095,7 +1149,7 @@ def get_all_devices() -> pd.DataFrame:
         df = pd.read_sql_query(query, conn)
 
     if not df.empty:
-        if "remote_password" in df.columns:
+        if include_secrets and "remote_password" in df.columns:
             df["remote_password"] = df["remote_password"].apply(
                 lambda x: decrypt_secret(x) if isinstance(x, str) and x else ""
             )
@@ -1118,7 +1172,7 @@ def get_all_devices() -> pd.DataFrame:
 
 def get_device_index() -> Dict[str, Dict[str, Dict[str, str]]]:
     """Returns device lookups keyed by current IP and by MAC address."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         query = """
             SELECT d.mac_address,
                    COALESCE((
@@ -1129,6 +1183,7 @@ def get_device_index() -> Dict[str, Dict[str, Dict[str, str]]]:
                    COALESCE(d.hostname, '') AS hostname,
                    COALESCE(d.custom_name, '') AS custom_name,
                    COALESCE(d.vendor, '') AS vendor,
+                   COALESCE(d.tags, '') AS tags,
                    d.status
             FROM devices d
         """
@@ -1136,13 +1191,14 @@ def get_device_index() -> Dict[str, Dict[str, Dict[str, str]]]:
 
     by_ip: Dict[str, Dict[str, str]] = {}
     by_mac: Dict[str, Dict[str, str]] = {}
-    for mac, ip, hostname, custom_name, vendor, status in rows:
+    for mac, ip, hostname, custom_name, vendor, tags, status in rows:
         device = {
             "mac_address": mac,
             "current_ip": ip,
             "hostname": hostname,
             "custom_name": custom_name,
             "vendor": vendor,
+            "tags": tags,
             "status": status,
         }
         by_mac[mac] = device
@@ -1156,7 +1212,7 @@ def record_service_clients(rows: List[Dict[str, object]]) -> None:
     if not rows:
         return
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         for row in rows:
             cursor.execute(
@@ -1186,7 +1242,7 @@ def record_service_clients(rows: List[Dict[str, object]]) -> None:
 
 
 def get_known_service_clients(local_port: Optional[int] = None) -> pd.DataFrame:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         query = """
             SELECT sc.local_port,
                    sc.remote_ip,
@@ -1216,7 +1272,7 @@ def log_event(
     port: Optional[int] = None,
 ) -> None:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             """
             INSERT INTO events (ts, level, category, message, mac_address, ip_address, port)
@@ -1228,7 +1284,7 @@ def log_event(
 
 
 def get_recent_events(limit: int = 100) -> pd.DataFrame:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             "SELECT ts, level, category, message, mac_address, ip_address, port "
             "FROM events ORDER BY id DESC LIMIT ?",
@@ -1261,7 +1317,7 @@ def get_subnet_utilization() -> pd.DataFrame:
     Older scans stored combined subnet labels such as '1.55.2.0/24, 192.168.1.0/24'.
     Those rows are split and deduplicated on (subnet, ip) so they do not double count.
     """
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         free_rows = conn.execute(
             "SELECT ip_address, subnet, last_checked FROM free_ips"
         ).fetchall()
@@ -1338,7 +1394,7 @@ def get_inventory_summary(now: Optional[datetime] = None) -> Dict[str, object]:
     cutoff_7d = (reference - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     cutoff_30d = (reference - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
 
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute(
             """
             SELECT
@@ -1396,7 +1452,7 @@ def get_recent_discoveries(days: int = 7, now: Optional[datetime] = None) -> pd.
     """Devices first seen within the given window, with their latest known IP."""
     reference = now or datetime.now()
     cutoff = (reference - timedelta(days=max(int(days), 0))).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             """
             SELECT
@@ -1427,7 +1483,7 @@ def get_recent_discoveries(days: int = 7, now: Optional[datetime] = None) -> pd.
 
 def get_policy_summary() -> Dict[str, int]:
     """Counts firewall policies by desired/applied/failed state."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute(
             """
             SELECT
@@ -1456,7 +1512,7 @@ def get_policy_summary() -> Dict[str, int]:
 
 def get_service_activity(limit: int = 10) -> pd.DataFrame:
     """Most frequently seen local service ports/processes in the persisted history."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             """
             SELECT
@@ -1476,7 +1532,7 @@ def get_service_activity(limit: int = 10) -> pd.DataFrame:
 
 def get_login_attempts() -> pd.DataFrame:
     """Failed-login counters and lockout windows for the admin dashboard section."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             """
             SELECT username, failures, locked_until, last_failure
@@ -1497,7 +1553,7 @@ def create_access_policy(
     """Creates (or returns) a desired access policy. Actual firewall state is applied separately."""
     clean_mac = normalize_mac(mac_address) if mac_address else ""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -1526,7 +1582,7 @@ def create_access_policy(
 
 
 def list_access_policies() -> pd.DataFrame:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         return pd.read_sql_query(
             """
             SELECT id, mac_address, ip_address, port, direction, enabled,
@@ -1539,14 +1595,14 @@ def list_access_policies() -> pd.DataFrame:
 
 
 def get_access_policy(policy_id: int) -> Optional[Dict[str, object]]:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM access_policies WHERE id = ?", (int(policy_id),)).fetchone()
         return dict(row) if row else None
 
 
 def get_enabled_access_policies() -> List[Dict[str, object]]:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT * FROM access_policies WHERE enabled = 1 ORDER BY id ASC"
@@ -1556,7 +1612,7 @@ def get_enabled_access_policies() -> List[Dict[str, object]]:
 
 def set_access_policy_enabled(policy_id: int, enabled: bool) -> None:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             "UPDATE access_policies SET enabled = ?, updated_at = ? WHERE id = ?",
             (1 if enabled else 0, now_str, int(policy_id)),
@@ -1566,7 +1622,7 @@ def set_access_policy_enabled(policy_id: int, enabled: bool) -> None:
 
 def update_access_policy_ip(policy_id: int, ip_address: str) -> None:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             "UPDATE access_policies SET ip_address = ?, updated_at = ? WHERE id = ?",
             (ip_address, now_str, int(policy_id)),
@@ -1576,7 +1632,7 @@ def update_access_policy_ip(policy_id: int, ip_address: str) -> None:
 
 def set_access_policy_result(policy_id: int, rule_name: str, last_error: str = "") -> None:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             "UPDATE access_policies SET rule_name = ?, last_error = ?, updated_at = ? WHERE id = ?",
             (rule_name, last_error, now_str, int(policy_id)),
@@ -1585,7 +1641,7 @@ def set_access_policy_result(policy_id: int, rule_name: str, last_error: str = "
 
 
 def delete_access_policy(policy_id: int) -> None:
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute("DELETE FROM access_policies WHERE id = ?", (int(policy_id),))
         conn.commit()
 
@@ -1603,7 +1659,7 @@ def update_device_asset(
 ) -> None:
     clean_mac = normalize_mac(mac)
     crit = criticality if criticality in ("low", "normal", "high", "critical") else "normal"
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             """
             UPDATE devices
@@ -1617,7 +1673,7 @@ def update_device_asset(
 
 def count_prune_offline_devices(days: int = 30) -> int:
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute(
             "SELECT COUNT(*) FROM devices WHERE status = 'Offline' AND last_seen < ?",
             (cutoff,),
@@ -1627,7 +1683,7 @@ def count_prune_offline_devices(days: int = 30) -> int:
 
 def count_prune_events(days: int = 90) -> int:
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         row = conn.execute("SELECT COUNT(*) FROM events WHERE ts < ?", (cutoff,)).fetchone()
     return int(row[0]) if row else 0
 
@@ -1636,7 +1692,7 @@ def save_port_audit(ip_address: str, mac_address: str, open_ports: List[int]) ->
     import json
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     clean_mac = normalize_mac(mac_address) if mac_address else ""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             "INSERT INTO port_audits (ip_address, mac_address, ts, open_ports_json) VALUES (?, ?, ?, ?)",
             (ip_address.strip(), clean_mac, now_str, json.dumps(sorted(set(int(p) for p in open_ports)))),
@@ -1646,7 +1702,7 @@ def save_port_audit(ip_address: str, mac_address: str, open_ports: List[int]) ->
 
 def get_port_baseline(ip_address: str, open_ports: List[int]) -> Dict[str, object]:
     import json
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         rows = conn.execute(
             "SELECT open_ports_json FROM port_audits WHERE ip_address = ? ORDER BY id DESC LIMIT 30",
             (ip_address.strip(),),
@@ -1687,7 +1743,7 @@ def upsert_device_identity(
     if not clean_mac:
         return
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.execute(
             """
             INSERT INTO device_identity (mac_address, presentation_name, device_type, services_json, source, updated_at)
@@ -1706,7 +1762,7 @@ def upsert_device_identity(
 
 def get_device_identities() -> Dict[str, Dict[str, object]]:
     import json
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         rows = conn.execute(
             "SELECT mac_address, presentation_name, device_type, services_json, source, updated_at FROM device_identity"
         ).fetchall()
@@ -1728,7 +1784,7 @@ def get_device_identities() -> Dict[str, Dict[str, object]]:
 
 def get_analytics_data() -> Dict[str, object]:
     """Compute fleet heartbeat timeline, new vs returning, IP churn, flapping, and MTTConfirm."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         # 1. Fleet heartbeat timeline (last 48 snapshots)
         hb_rows = conn.execute(
             """
@@ -1929,7 +1985,7 @@ def create_device_group(
     enc_pw = encrypt_secret(remote_password) if remote_password else ""
     clean_macs = _clean_mac_list(macs)
 
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -2009,7 +2065,7 @@ def update_device_group(
     )
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         row = cursor.execute(
             "SELECT remote_password FROM device_groups WHERE id = ?", (int(group_id),)
@@ -2072,7 +2128,7 @@ def update_device_group(
 
 def delete_device_group(group_id: int) -> bool:
     """Deletes a PC group and its memberships."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("DELETE FROM device_group_members WHERE group_id = ?", (int(group_id),))
@@ -2084,7 +2140,7 @@ def delete_device_group(group_id: int) -> bool:
 
 def list_device_groups(include_secrets: bool = False) -> List[Dict[str, Any]]:
     """Lists all PC groups along with member device metadata and live status."""
-    with sqlite3.connect(DB_FILE, timeout=10) as conn:
+    with db_conn() as conn:
         conn.row_factory = sqlite3.Row
         group_rows = conn.execute(
             "SELECT * FROM device_groups ORDER BY LOWER(name) ASC, id ASC"

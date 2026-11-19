@@ -11,8 +11,9 @@ Windows-only **FastAPI + Vue 3** dashboard for LAN inventory, DPAPI-encrypted re
 - **Scanner & Topology (`scanner.py`, `proximity.py`, `discovery.py`)**: Concurrent ping/ARP/nbtstat, TCP port audit with >=80% baseline drift detection, latency proximity clustering, and stdlib-only mDNS/SSDP/rDNS/SNMP identity discovery.
 - **Background Monitor & Alerts (`monitor.py`, `alerts.py`)**: Opt-in scheduler thread (`auto_scan_minutes = 0` disables), heartbeat tracking (`/api/health/live`), and deduplicated alerts with acknowledge/snooze.
 - **Firewall & Quarantine (`access_control.py`, `quarantine.py`)**: Windows Firewall `NetInv` rules with drift classification and opt-in rogue-device quarantine (dry-run enabled by default).
-- **Reports (`exporter.py`)**: Word (`.docx`), Excel (`.xlsx`), and CSV exports (passwords redacted unless admin requests `include_credentials=true`), plus CSV import, `VACUUM INTO` backups, and restore.
-- **Frontend (`frontend/`)**: Vue 3 + Vite + Tailwind CSS with Arabic (RTL default) / English (LTR) support and `Ctrl+K` global search.
+- **PC Groups & Lab Orchestration (`remote_actions.py`)**: Organize Windows PCs into groups with DPAPI-encrypted shared credentials, bulk Wake-on-LAN, remote Sleep, WinRM/WMI browser launches, and downloadable target setup / add-user `.bat` scripts.
+- **Reports (`exporter.py`)**: Word (`.docx`), Excel (`.xlsx`), and CSV exports (formula-sanitized, passwords redacted unless admin requests `include_credentials=true`), plus DPAPI-encrypting CSV import, `VACUUM INTO` backups, and restore.
+- **Frontend (`frontend/`)**: Vue 3 + Vite + Tailwind CSS (lazy-loaded views, responsive sidebar, bulk device actions, sortable columns) with Arabic (RTL default) / English (LTR) support and `Ctrl+K` global search.
 
 ## Running
 
@@ -25,7 +26,10 @@ npm --prefix frontend run build
 python -m uvicorn api:app --host 0.0.0.0 --port 8000
 ```
 
-Or run `run_server.vbs` (or elevated for live Windows Firewall control).
+Portable launchers (set optional `NETPULSE_PYTHON` env var to override `python` on `PATH`):
+- `start_netpulse.bat` — dev mode (backend + Vite dev server)
+- `run_server.vbs` — silent background server
+- `run_server_admin.vbs` — elevated server for live Windows Firewall control
 
 ### Optional HTTPS / Windows Service
 For TLS on the LAN, pass `--ssl-keyfile` and `--ssl-certfile` to `uvicorn`:

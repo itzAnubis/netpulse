@@ -1,13 +1,14 @@
 <script setup>
 import { ref, computed, onMounted, inject, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { apiGet, apiPost, apiUpload } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
-import { ipInCidr } from '../utils/network'
+import { ipInCidr, ipToInt } from '../utils/network'
 
 const route = useRoute()
+const router = useRouter()
 const { isAdmin } = useAuth()
 const { t, lang } = useI18n()
 const { showToast } = useToast()
@@ -20,6 +21,11 @@ const devices = ref([])
 const searchQuery = ref('')
 const activeFilter = ref('all')
 const copiedIp = ref(null)
+const sortKey = ref('ip')
+const sortAsc = ref(true)
+const selectedMacs = ref([])
+const bulkTagInput = ref('')
+const bulkBusy = ref(false)
 
 // Device Detail Drawer state
 const editingDevice = ref(null)
@@ -286,6 +292,117 @@ function downloadReport(fmt) {
   window.open(`/api/export/devices.${fmt}?include_credentials=${creds}`, '_blank')
 }
 
+function toggleSort(key) {
+  if (sortKey.value === key) {
+    sortAsc.value = !sortAsc.value
+  } else {
+    sortKey.value = key
+    sortAsc.value = true
+  }
+}
+
+const sortedDevices = computed(() => {
+  const list = [...filteredDevices.value]
+  const dir = sortAsc.value ? 1 : -1
+  list.sort((a, b) => {
+    if (sortKey.value === 'ip') {
+      const ai = ipToInt(a.ip_address) ?? Number.MAX_SAFE_INTEGER
+      const bi = ipToInt(b.ip_address) ?? Number.MAX_SAFE_INTEGER
+      return (ai - bi) * dir
+    }
+    if (sortKey.value === 'rtt') {
+      const ar = a.rtt_median ?? Number.MAX_SAFE_INTEGER
+      const br = b.rtt_median ?? Number.MAX_SAFE_INTEGER
+      return (ar - br) * dir
+    }
+    if (sortKey.value === 'vendor') {
+      return String(a.vendor || '').localeCompare(String(b.vendor || '')) * dir
+    }
+    const an = String(a.custom_name || a.presentation_name || a.hostname || a.mac_address || '')
+    const bn = String(b.custom_name || b.presentation_name || b.hostname || b.mac_address || '')
+    return an.localeCompare(bn) * dir
+  })
+  return list
+})
+
+const allVisibleSelected = computed(() =>
+  sortedDevices.value.length > 0 && sortedDevices.value.every((d) => selectedMacs.value.includes(d.mac_address))
+)
+
+function toggleSelectAll() {
+  if (allVisibleSelected.value) {
+    selectedMacs.value = []
+  } else {
+    selectedMacs.value = sortedDevices.value.map((d) => d.mac_address)
+  }
+}
+
+function toggleSelectOne(mac) {
+  const idx = selectedMacs.value.indexOf(mac)
+  if (idx >= 0) selectedMacs.value.splice(idx, 1)
+  else selectedMacs.value.push(mac)
+}
+
+async function runBulkConfirm() {
+  if (!selectedMacs.value.length || bulkBusy.value) return
+  bulkBusy.value = true
+  try {
+    await Promise.all(selectedMacs.value.map((m) => apiPost(`/api/devices/${encodeURIComponent(m)}/confirm`, {})))
+    showToast(
+      lang.value === 'ar' ? `تم تأكيد ${selectedMacs.value.length} جهاز` : `Confirmed ${selectedMacs.value.length} device(s)`,
+      'success'
+    )
+    selectedMacs.value = []
+    await fetchData()
+  } catch (err) {
+    showToast(err.message, 'error')
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+async function runBulkTag() {
+  const tag = bulkTagInput.value.trim()
+  if (!selectedMacs.value.length || !tag || bulkBusy.value) return
+  bulkBusy.value = true
+  try {
+    const res = await apiPost('/api/devices/bulk-tag', { macs: selectedMacs.value, tags: tag })
+    showToast(
+      lang.value === 'ar' ? `تم إضافة الوسم لـ ${res.updated} جهاز` : `Tagged ${res.updated} device(s)`,
+      'success'
+    )
+    bulkTagInput.value = ''
+    selectedMacs.value = []
+    await fetchData()
+  } catch (err) {
+    showToast(err.message, 'error')
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
+async function runBulkDelete() {
+  if (!selectedMacs.value.length || bulkBusy.value) return
+  const msg = lang.value === 'ar'
+    ? `هل تريد حذف ${selectedMacs.value.length} جهاز من قاعدة البيانات نهائياً؟`
+    : `Permanently delete ${selectedMacs.value.length} selected device(s)?`
+  if (!window.confirm(msg)) return
+  bulkBusy.value = true
+  try {
+    const res = await apiPost('/api/devices/bulk-delete', { macs: selectedMacs.value })
+    showToast(
+      lang.value === 'ar' ? `تم حذف ${res.deleted} جهاز` : `Deleted ${res.deleted} device(s)`,
+      'info'
+    )
+    selectedMacs.value = []
+    await fetchData()
+  } catch (err) {
+    showToast(err.message, 'error')
+  } finally {
+    bulkBusy.value = false
+  }
+}
+
 async function handleCsvImport(ev) {
   const file = ev.target.files?.[0]
   if (!file) return
@@ -295,8 +412,8 @@ async function handleCsvImport(ev) {
     const res = await apiUpload('/api/import/devices', fd)
     showToast(
       lang.value === 'ar'
-        ? `تم استيراد ${res.inserted} وتحديث ${res.updated}`
-        : `Imported ${res.inserted}, updated ${res.updated}`,
+        ? `تم استيراد ${res.imported ?? 0} وتخطي ${res.skipped ?? 0}`
+        : `Imported ${res.imported ?? 0}, skipped ${res.skipped ?? 0}`,
       'success'
     )
     await fetchData()
@@ -366,34 +483,15 @@ function downloadRdp(device) {
   )
 }
 
-function exportCsv() {
-  const headers = ['Status', 'Hostname', 'Custom Name', 'IP', 'MAC', 'Vendor', 'RTT (ms)', 'Last Seen']
-  const rows = filteredDevices.value.map((d) => [
-    d.status,
-    d.hostname || '',
-    d.custom_name || '',
-    d.ip_address || '',
-    d.mac_address || '',
-    d.vendor || '',
-    d.rtt_median ?? '',
-    d.last_seen || '',
-  ])
-  const csv = [headers, ...rows]
-    .map((r) => r.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(','))
-    .join('\n')
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = 'netpulse_devices.csv'
-  a.click()
-  URL.revokeObjectURL(url)
-  showToast(
-    lang.value === 'ar'
-      ? `تم تصدير ${filteredDevices.value.length} جهاز إلى CSV`
-      : `Exported ${filteredDevices.value.length} devices to CSV`,
-    'success'
-  )
+function closeDrawer() {
+  editingDevice.value = null
+  revealedPassword.value = ''
+  editForm.value.remote_password = ''
+  if (route.query.mac) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.mac
+    router.replace({ query: nextQuery })
+  }
 }
 
 onMounted(async () => {
@@ -687,6 +785,32 @@ watch(
           </div>
         </div>
 
+        <div v-if="isAdmin && selectedMacs.length > 0" class="mb-3 px-4 py-2.5 rounded-xl bg-primary/10 border border-primary/25 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span class="font-semibold text-primary">
+            {{ lang === 'ar' ? `تم تحديد ${selectedMacs.length} جهاز` : `${selectedMacs.length} device(s) selected` }}
+          </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" @click="runBulkConfirm" :disabled="bulkBusy" class="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-900 border border-emerald-300 font-semibold cursor-pointer">
+              {{ lang === 'ar' ? 'تأكيد المحدد' : 'Confirm' }}
+            </button>
+            <input
+              v-model="bulkTagInput"
+              type="text"
+              :placeholder="lang === 'ar' ? 'وسم جديد...' : 'Add tag...'"
+              class="px-2.5 py-1 rounded-lg bg-surface-container-lowest border border-outline-variant/40 text-xs w-28"
+            />
+            <button type="button" @click="runBulkTag" :disabled="bulkBusy || !bulkTagInput.trim()" class="px-2.5 py-1 rounded-lg bg-primary text-on-primary font-semibold disabled:opacity-40 cursor-pointer">
+              {{ lang === 'ar' ? 'إضافة وسم' : 'Tag' }}
+            </button>
+            <button type="button" @click="runBulkDelete" :disabled="bulkBusy" class="px-2.5 py-1 rounded-lg bg-error/15 text-error border border-error/30 font-semibold cursor-pointer">
+              {{ lang === 'ar' ? 'حذف المحدد' : 'Delete' }}
+            </button>
+            <button type="button" @click="selectedMacs = []" class="px-2 py-1 text-on-surface-variant hover:text-on-surface cursor-pointer">
+              {{ lang === 'ar' ? 'إلغاء' : 'Clear' }}
+            </button>
+          </div>
+        </div>
+
         <div v-if="loading" class="py-space-xl text-center text-on-surface-variant font-body-sm">
           ...
         </div>
@@ -695,17 +819,28 @@ watch(
           <table class="w-full text-start">
             <thead>
               <tr class="bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm uppercase">
-                <th class="py-space-sm px-space-md rounded-s-lg">{{ t('State & Host') }}</th>
-                <th class="py-space-sm px-space-md">{{ t('IP Address') }}</th>
-                <th class="py-space-sm px-space-md">{{ t('Hardware / OUI') }}</th>
-                <th class="py-space-sm px-space-md">{{ t('RTT Latency') }}</th>
+                <th v-if="isAdmin" class="py-space-sm ps-space-md w-8 rounded-s-lg">
+                  <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAll" aria-label="Select all devices" />
+                </th>
+                <th class="py-space-sm px-space-md cursor-pointer select-none" :class="{ 'rounded-s-lg': !isAdmin }" @click="toggleSort('name')">
+                  {{ t('State & Host') }} <span v-if="sortKey === 'name'">{{ sortAsc ? '▲' : '▼' }}</span>
+                </th>
+                <th class="py-space-sm px-space-md cursor-pointer select-none" @click="toggleSort('ip')">
+                  {{ t('IP Address') }} <span v-if="sortKey === 'ip'">{{ sortAsc ? '▲' : '▼' }}</span>
+                </th>
+                <th class="py-space-sm px-space-md cursor-pointer select-none" @click="toggleSort('vendor')">
+                  {{ t('Hardware / OUI') }} <span v-if="sortKey === 'vendor'">{{ sortAsc ? '▲' : '▼' }}</span>
+                </th>
+                <th class="py-space-sm px-space-md cursor-pointer select-none" @click="toggleSort('rtt')">
+                  {{ t('RTT Latency') }} <span v-if="sortKey === 'rtt'">{{ sortAsc ? '▲' : '▼' }}</span>
+                </th>
                 <th class="py-space-sm px-space-md">{{ t('Tags') }}</th>
                 <th class="py-space-sm px-space-md text-end rounded-e-lg">{{ t('Actions') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-surface-container-low">
               <tr
-                v-for="device in filteredDevices"
+                v-for="device in sortedDevices"
                 :key="device.mac_address"
                 class="hover:bg-surface-container-low/60 transition-colors group"
                 :class="{
@@ -713,6 +848,14 @@ watch(
                   'opacity-65': device.status !== 'Online',
                 }"
               >
+                <td v-if="isAdmin" class="py-space-sm ps-space-md">
+                  <input
+                    type="checkbox"
+                    :checked="selectedMacs.includes(device.mac_address)"
+                    @change="toggleSelectOne(device.mac_address)"
+                    :aria-label="`Select ${device.mac_address}`"
+                  />
+                </td>
                 <td class="py-space-sm px-space-md">
                   <div class="flex items-center gap-space-sm">
                     <span
@@ -937,8 +1080,11 @@ watch(
     <!-- Device Detail Drawer -->
     <div
       v-if="editingDevice"
+      role="dialog"
+      aria-modal="true"
       class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex justify-end"
-      @click.self="editingDevice = null"
+      @click.self="closeDrawer"
+      @keydown.esc="closeDrawer"
     >
       <div class="bg-surface-container-lowest shadow-2xl max-w-lg w-full h-full flex flex-col border-s border-outline-variant/20">
         <div class="flex items-center justify-between p-5 border-b border-outline-variant/20">
@@ -950,7 +1096,7 @@ watch(
               {{ editingDevice.ip_address || '--' }} · {{ editingDevice.mac_address }} · {{ editingDevice.vendor }}
             </span>
           </div>
-          <button type="button" @click="editingDevice = null" class="text-outline hover:text-on-surface cursor-pointer">
+          <button type="button" @click="closeDrawer" class="text-outline hover:text-on-surface cursor-pointer">
             <span class="material-symbols-outlined">close</span>
           </button>
         </div>
@@ -999,7 +1145,7 @@ watch(
                 </button>
               </div>
               <input v-model="editForm.remote_password" type="password" dir="ltr" :placeholder="t('Leave blank to keep existing password')" class="w-full bg-surface-container-low px-3 py-2 rounded-lg font-mono text-sm" />
-              <div v-if="revealedPassword" class="mt-1.5 p-2 rounded bg-surface-container text-xs font-mono text-amber-300" dir="ltr">
+              <div v-if="revealedPassword" class="mt-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-xs font-mono text-amber-900 select-all" dir="ltr">
                 {{ revealedPassword }}
               </div>
               <div v-if="editingDevice.password_changed_at" class="text-[11px] text-on-surface-variant mt-1">
@@ -1052,7 +1198,7 @@ watch(
             </div>
             <div v-if="isAdmin" class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-outline-variant/20">
               <div class="flex gap-2">
-                <button type="button" @click="approveDevice(editingDevice)" class="px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-xs font-semibold">
+                <button type="button" @click="approveDevice(editingDevice)" class="px-3 py-1.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-semibold cursor-pointer">
                   {{ lang === 'ar' ? 'اعتماد (موثوق)' : 'Approve & Trust' }}
                 </button>
                 <button type="button" @click="quarantineDeviceAction(editingDevice)" class="px-3 py-1.5 rounded-lg bg-error/15 text-error border border-error/30 text-xs font-semibold">

@@ -41,7 +41,7 @@ defineProps({
   },
 })
 
-const emit = defineEmits(['update:selectedSubnet', 'rescan', 'open-search'])
+const emit = defineEmits(['update:selectedSubnet', 'rescan', 'open-search', 'toggle-sidebar'])
 
 const denseMode = ref(localStorage.getItem('netpulse_density') === 'compact')
 
@@ -58,9 +58,19 @@ onMounted(() => {
 
 <template>
   <header
-    class="fixed top-0 start-64 end-0 h-16 bg-surface/90 backdrop-blur-xl shadow-[0_1px_8px_rgba(0,0,0,0.04)] z-40 flex items-center justify-between px-gutter"
+    class="fixed top-0 start-0 lg:start-64 end-0 h-16 bg-surface/90 backdrop-blur-xl shadow-[0_1px_8px_rgba(0,0,0,0.04)] z-40 flex items-center justify-between px-gutter"
   >
     <div class="flex items-center gap-space-md">
+      <!-- Mobile Sidebar Toggle -->
+      <button
+        type="button"
+        @click="emit('toggle-sidebar')"
+        class="lg:hidden p-2 rounded-lg bg-surface-container-lowest text-on-surface hover:bg-surface-container-high cursor-pointer"
+        aria-label="Toggle navigation menu"
+      >
+        <span class="material-symbols-outlined text-[20px]">menu</span>
+      </button>
+
       <!-- Subnet Selector -->
       <div
         class="flex items-center gap-space-xs bg-surface-container-lowest px-space-md py-space-xs rounded-lg shadow-[0_1px_3px_rgba(15,23,42,0.04)]"

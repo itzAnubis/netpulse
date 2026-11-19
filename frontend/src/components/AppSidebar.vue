@@ -3,6 +3,11 @@ import { RouterLink, useRouter } from 'vue-router'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 
+const props = defineProps({
+  open: { type: Boolean, default: false },
+})
+const emit = defineEmits(['close'])
+
 const router = useRouter()
 const { user, logout } = useAuth()
 const { t, lang } = useI18n()
@@ -28,7 +33,8 @@ async function handleLogout() {
 
 <template>
   <aside
-    class="fixed start-0 top-0 h-full w-64 bg-surface-container-lowest shadow-[0_1px_8px_rgba(0,0,0,0.04)] z-50 flex flex-col justify-between"
+    class="fixed start-0 top-0 h-full w-64 bg-surface-container-lowest shadow-[0_1px_8px_rgba(0,0,0,0.04)] z-50 flex flex-col justify-between transition-transform duration-200 lg:translate-x-0"
+    :class="open ? 'translate-x-0' : (lang === 'ar' ? 'translate-x-full' : '-translate-x-full')"
   >
     <div class="flex flex-col">
       <!-- Brand Logo -->
@@ -69,7 +75,7 @@ async function handleLogout() {
         >
           <a
             :href="item.to"
-            @click.prevent="$router.push(item.to)"
+            @click.prevent="$router.push(item.to); emit('close')"
             class="flex items-center gap-space-sm px-space-md py-space-sm rounded-lg transition-colors"
             :class="
               isExactActive

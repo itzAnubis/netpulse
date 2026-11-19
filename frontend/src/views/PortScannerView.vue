@@ -1,10 +1,12 @@
 <script setup>
 import { ref, computed, onMounted, inject, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { apiGet, apiPost } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
 
+const route = useRoute()
 const { isAdmin } = useAuth()
 const { t, lang } = useI18n()
 const { showToast } = useToast()
@@ -95,7 +97,17 @@ async function runProbe() {
   }
 }
 
-onMounted(loadInitial)
+onMounted(() => {
+  if (typeof route.query.ip === 'string' && route.query.ip.trim()) {
+    customIp.value = route.query.ip.trim()
+  }
+  loadInitial()
+})
+watch(() => route.query.ip, (ip) => {
+  if (typeof ip === 'string' && ip.trim()) {
+    customIp.value = ip.trim()
+  }
+})
 watch(() => refreshTick?.value, loadInitial)
 </script>
 

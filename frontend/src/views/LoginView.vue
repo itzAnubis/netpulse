@@ -1,12 +1,13 @@
 <script setup>
 import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { apiPost } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 
+const route = useRoute()
 const router = useRouter()
-const { needsSetup, fetchAuth, setUser } = useAuth()
+const { authChecked, needsSetup, fetchAuth, setUser } = useAuth()
 const { lang } = useI18n()
 
 const username = ref('')
@@ -16,7 +17,9 @@ const errorMsg = ref('')
 const loading = ref(false)
 
 onMounted(async () => {
-  await fetchAuth()
+  if (!authChecked.value) {
+    await fetchAuth()
+  }
 })
 
 async function handleSubmit() {
@@ -33,7 +36,8 @@ async function handleSubmit() {
       password: password.value,
     })
     setUser(u)
-    router.replace('/')
+    const dest = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/') ? route.query.redirect : '/'
+    router.replace(dest)
   } catch (err) {
     errorMsg.value = err.message
   } finally {
@@ -94,7 +98,7 @@ async function handleSubmit() {
             v-model="password"
             type="password"
             required
-            autocomplete="current-password"
+            :autocomplete="needsSetup ? 'new-password' : 'current-password'"
             class="w-full px-3 py-2 rounded-lg bg-surface-container border border-outline-variant/30 text-sm text-on-surface focus:outline-none focus:border-primary"
           />
         </div>
@@ -107,6 +111,7 @@ async function handleSubmit() {
             v-model="confirmPassword"
             type="password"
             required
+            autocomplete="new-password"
             class="w-full px-3 py-2 rounded-lg bg-surface-container border border-outline-variant/30 text-sm text-on-surface focus:outline-none focus:border-primary"
           />
         </div>

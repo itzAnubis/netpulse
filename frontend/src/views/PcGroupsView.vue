@@ -54,9 +54,10 @@ const loadingSetupScript = ref(false)
 const addUserModalOpen = ref(false)
 const addUserForm = ref({
   username: 'netpulse',
-  password: 'NetPulse@2026',
+  password: '',
   hide_from_login: true,
 })
+const showAddUserPw = ref(false)
 const addUserScriptText = ref('')
 const addUserFilename = ref('netpulse_add_netpulse.bat')
 const loadingAddUserScript = ref(false)
@@ -546,20 +547,36 @@ function downloadSetupScript() {
   URL.revokeObjectURL(url)
 }
 
+function closeGroupEditor() {
+  editorOpen.value = false
+  revealedGroupPassword.value = ''
+  groupForm.value.remote_password = ''
+}
+
 async function openAddUserModal() {
   addUserModalOpen.value = true
-  await refreshAddUserScript()
+  addUserScriptText.value = ''
+  if (addUserForm.value.password) {
+    await refreshAddUserScript()
+  }
 }
 
 async function refreshAddUserScript() {
+  if (!addUserForm.value.password) {
+    addUserScriptText.value = ''
+    showToast(
+      lang.value === 'ar' ? 'أدخل كلمة مرور قوية أولاً لتوليد السكريبت' : 'Enter a strong password first to generate the script',
+      'warning'
+    )
+    return
+  }
   loadingAddUserScript.value = true
   try {
-    const params = new URLSearchParams({
+    const res = await apiPost('/api/groups/add-user-script', {
       username: addUserForm.value.username.trim() || 'netpulse',
       password: addUserForm.value.password,
-      hide_from_login: addUserForm.value.hide_from_login ? 'true' : 'false',
+      hide_from_login: Boolean(addUserForm.value.hide_from_login),
     })
-    const res = await apiGet(`/api/groups/add-user-script?${params.toString()}`)
     addUserScriptText.value = res.script || ''
     addUserFilename.value = res.filename || 'netpulse_add_netpulse.bat'
   } catch (err) {
@@ -964,8 +981,10 @@ onUnmounted(stopExecTimer)
     <!-- Create / Edit Group Modal -->
     <div
       v-if="editorOpen"
+      role="dialog"
+      aria-modal="true"
       class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="editorOpen = false"
+      @click.self="closeGroupEditor"
     >
       <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
@@ -978,7 +997,7 @@ onUnmounted(stopExecTimer)
           </h3>
           <button
             type="button"
-            @click="editorOpen = false"
+            @click="closeGroupEditor"
             class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
           >
             <span class="material-symbols-outlined text-[20px]">close</span>
@@ -1752,14 +1771,25 @@ onUnmounted(stopExecTimer)
               <label class="block text-xs font-semibold text-on-surface-variant mb-1">
                 {{ lang === 'ar' ? 'كلمة المرور' : 'Password' }}
               </label>
-              <input
-                v-model="addUserForm.password"
-                @change="refreshAddUserScript"
-                type="text"
-                dir="ltr"
-                placeholder="NetPulse@2026"
-                class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono text-on-surface"
-              />
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model="addUserForm.password"
+                  @change="refreshAddUserScript"
+                  :type="showAddUserPw ? 'text' : 'password'"
+                  dir="ltr"
+                  autocomplete="new-password"
+                  :placeholder="lang === 'ar' ? 'أدخل كلمة مرور قوية' : 'Enter a strong password'"
+                  class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono text-on-surface"
+                />
+                <button
+                  type="button"
+                  @click="showAddUserPw = !showAddUserPw"
+                  class="px-2.5 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-on-surface-variant cursor-pointer"
+                  :title="showAddUserPw ? 'Hide' : 'Show'"
+                >
+                  <span class="material-symbols-outlined text-[18px]">{{ showAddUserPw ? 'visibility_off' : 'visibility' }}</span>
+                </button>
+              </div>
             </div>
           </div>
 

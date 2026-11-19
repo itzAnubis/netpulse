@@ -13,9 +13,11 @@ const { toasts, dismissToast } = useToast()
       :class="
         toast.type === 'error'
           ? 'bg-error text-on-error'
-          : toast.type === 'success'
-            ? 'bg-tertiary text-on-tertiary'
-            : 'bg-inverse-surface text-inverse-on-surface'
+          : toast.type === 'warning'
+            ? 'bg-amber-600 text-white'
+            : toast.type === 'success'
+              ? 'bg-tertiary text-on-tertiary'
+              : 'bg-inverse-surface text-inverse-on-surface'
       "
     >
       <div class="flex items-center gap-2 min-w-0">
@@ -23,9 +25,11 @@ const { toasts, dismissToast } = useToast()
           {{
             toast.type === 'error'
               ? 'error'
-              : toast.type === 'success'
-                ? 'check_circle'
-                : 'info'
+              : toast.type === 'warning'
+                ? 'warning'
+                : toast.type === 'success'
+                  ? 'check_circle'
+                  : 'info'
           }}
         </span>
         <span class="break-words">{{ toast.message }}</span>

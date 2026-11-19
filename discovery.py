@@ -172,6 +172,19 @@ def probe_ssdp(timeout: float = 1.5) -> Dict[str, Dict[str, str]]:
     return results
 
 
+def _ber_len(length: int) -> bytes:
+    """Encode an ASN.1 BER length (short or long form)."""
+    if length < 0x80:
+        return bytes([length])
+    out = bytearray()
+    n = length
+    while n > 0:
+        out.append(n & 0xFF)
+        n >>= 8
+    out.reverse()
+    return bytes([0x80 | len(out)]) + bytes(out)
+
+
 def _snmp_get_sysname(ip: str, community: str, timeout: float = 0.6) -> Optional[str]:
     """Minimal read-only SNMP v2c GET for sysName (1.3.6.1.2.1.1.5.0), stdlib only."""
     if not community:
@@ -179,15 +192,16 @@ def _snmp_get_sysname(ip: str, community: str, timeout: float = 0.6) -> Optional
     comm_bytes = community.encode("ascii", errors="ignore")
     # OID 1.3.6.1.2.1.1.5.0 -> 2b 06 01 02 01 01 05 00
     oid = b"\x06\x08\x2b\x06\x01\x02\x01\x01\x05\x00"
-    varbind = b"\x30" + bytes([len(oid) + 2]) + oid + b"\x05\x00"
-    varbind_list = b"\x30" + bytes([len(varbind)]) + varbind
+    vb_body = oid + b"\x05\x00"
+    varbind = b"\x30" + _ber_len(len(vb_body)) + vb_body
+    varbind_list = b"\x30" + _ber_len(len(varbind)) + varbind
     req_id = b"\x02\x01\x01\x02\x01\x00\x02\x01\x00"
     pdu_body = req_id + varbind_list
-    pdu = b"\xa0" + bytes([len(pdu_body)]) + pdu_body
+    pdu = b"\xa0" + _ber_len(len(pdu_body)) + pdu_body
     ver = b"\x02\x01\x01"  # SNMPv2c
-    comm = b"\x04" + bytes([len(comm_bytes)]) + comm_bytes
+    comm = b"\x04" + _ber_len(len(comm_bytes)) + comm_bytes
     msg_body = ver + comm + pdu
-    packet = b"\x30" + bytes([len(msg_body)]) + msg_body
+    packet = b"\x30" + _ber_len(len(msg_body)) + msg_body
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -245,16 +259,15 @@ def run_passive_discovery() -> Dict[str, Any]:
 
         if not pname:
             try:
-                old_to = socket.getdefaulttimeout()
-                socket.setdefaulttimeout(0.3)
-                try:
-                    rdns, _, _ = socket.gethostbyaddr(ip)
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=1) as ex:
+                    fut = ex.submit(socket.gethostbyaddr, ip)
+                    rdns, _, _ = fut.result(timeout=0.3)
                     if rdns and rdns != ip:
                         pname = rdns
                         sources.append("rDNS")
-                finally:
-                    socket.setdefaulttimeout(old_to)
-            except OSError:
+            except Exception:
                 pass
 
         if snmp_comm:

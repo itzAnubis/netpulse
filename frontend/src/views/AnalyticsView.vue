@@ -29,18 +29,22 @@ const confirmPct = computed(() => {
   return Math.round((data.value.confirmed_devices / data.value.total_devices) * 100)
 })
 
-const chartPoints = computed(() => {
+const hoveredPoint = ref(null)
+
+const chartNodes = computed(() => {
   const tl = data.value.timeline || []
-  if (tl.length === 0) return ''
-  const maxVal = Math.max(1, ...tl.map((p) => p.online + p.offline))
-  return tl
-    .map((p, idx) => {
-      const x = tl.length === 1 ? 300 : (idx / (tl.length - 1)) * 600
-      const y = 140 - (p.online / maxVal) * 120
-      return `${x.toFixed(1)},${y.toFixed(1)}`
-    })
-    .join(' ')
+  if (tl.length === 0) return []
+  const maxVal = Math.max(1, ...tl.map((p) => (p.online || 0) + (p.offline || 0)))
+  return tl.map((p, idx) => {
+    const x = tl.length === 1 ? 300 : 20 + (idx / (tl.length - 1)) * 560
+    const y = 135 - ((p.online || 0) / maxVal) * 115
+    return { ...p, x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), maxVal }
+  })
 })
+
+const chartPoints = computed(() => chartNodes.value.map((p) => `${p.x},${p.y}`).join(' '))
+
+const maxDailyNew = computed(() => Math.max(1, ...(data.value.daily_new || []).map((d) => d.count || 0)))
 
 onMounted(loadAnalytics)
 </script>
@@ -64,7 +68,7 @@ onMounted(loadAnalytics)
       </div>
       <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
         <div class="text-xs text-on-surface-variant">{{ lang === 'ar' ? 'أجهزة متذبذبة (24 ساعة)' : 'Flapping Devices (24h)' }}</div>
-        <div class="text-2xl font-bold text-amber-400 mt-1">{{ data.flapping.length }}</div>
+        <div class="text-2xl font-bold text-amber-700 mt-1">{{ data.flapping.length }}</div>
       </div>
       <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
         <div class="text-xs text-on-surface-variant">{{ lang === 'ar' ? 'أجهزة بتغير IP متكرر' : 'Multi-IP Churn MACs' }}</div>
@@ -74,21 +78,67 @@ onMounted(loadAnalytics)
 
     <!-- Fleet Heartbeat SVG Timeline -->
     <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
-      <h3 class="text-sm font-semibold mb-3">
-        {{ lang === 'ar' ? 'الخط الزمني للأجهزة المتصلة' : 'Fleet Online Heartbeat Timeline' }}
-      </h3>
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="text-sm font-semibold">
+          {{ lang === 'ar' ? 'الخط الزمني للأجهزة المتصلة' : 'Fleet Online Heartbeat Timeline' }}
+        </h3>
+        <span v-if="hoveredPoint" class="text-xs font-mono text-primary font-semibold">
+          {{ hoveredPoint.ts || hoveredPoint.day }} — {{ hoveredPoint.online }} online / {{ hoveredPoint.offline }} offline
+        </span>
+      </div>
       <div v-if="data.timeline.length === 0" class="text-xs text-on-surface-variant py-6 text-center">
         {{ lang === 'ar' ? 'لا توجد لقطات كافية بعد' : 'Not enough scan snapshots yet.' }}
       </div>
-      <svg v-else viewBox="0 0 600 150" class="w-full h-40 overflow-visible">
-        <polyline
-          fill="none"
-          stroke="currentColor"
-          class="text-primary"
-          stroke-width="2.5"
-          :points="chartPoints"
-        />
-      </svg>
+      <div v-else>
+        <svg viewBox="0 0 600 160" class="w-full h-44 overflow-visible">
+          <line x1="20" y1="20" x2="580" y2="20" stroke="currentColor" class="text-outline-variant/25" stroke-dasharray="3 3" />
+          <line x1="20" y1="77" x2="580" y2="77" stroke="currentColor" class="text-outline-variant/25" stroke-dasharray="3 3" />
+          <line x1="20" y1="135" x2="580" y2="135" stroke="currentColor" class="text-outline-variant/40" />
+          <polyline
+            fill="none"
+            stroke="currentColor"
+            class="text-primary"
+            stroke-width="2.5"
+            :points="chartPoints"
+          />
+          <circle
+            v-for="(pt, idx) in chartNodes"
+            :key="idx"
+            :cx="pt.x"
+            :cy="pt.y"
+            r="4.5"
+            class="fill-primary cursor-pointer"
+            @mouseenter="hoveredPoint = pt"
+            @mouseleave="hoveredPoint = null"
+          />
+        </svg>
+        <div class="flex justify-between text-[10px] font-mono text-on-surface-variant px-2 mt-1">
+          <span>{{ chartNodes[0]?.ts || chartNodes[0]?.day || '' }}</span>
+          <span>{{ chartNodes[chartNodes.length - 1]?.ts || chartNodes[chartNodes.length - 1]?.day || '' }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Daily New Devices Bar Chart -->
+    <div v-if="data.daily_new && data.daily_new.length" class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
+      <h3 class="text-sm font-semibold mb-3">
+        {{ lang === 'ar' ? 'الأجهزة الجديدة يومياً' : 'Daily New Devices Discovered' }}
+      </h3>
+      <div class="flex items-end gap-2 h-28 pt-2">
+        <div
+          v-for="d in data.daily_new"
+          :key="d.day"
+          class="flex-1 flex flex-col items-center gap-1 min-w-0"
+          :title="`${d.day}: ${d.count}`"
+        >
+          <span class="text-[10px] font-mono text-on-surface-variant">{{ d.count }}</span>
+          <div
+            class="w-full max-w-[28px] rounded-t bg-primary/80 transition-all"
+            :style="{ height: `${Math.max(8, Math.round((d.count / maxDailyNew) * 76))}px` }"
+          ></div>
+          <span class="text-[10px] font-mono text-on-surface-variant truncate w-full text-center">{{ String(d.day || '').slice(5) }}</span>
+        </div>
+      </div>
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -101,7 +151,15 @@ onMounted(loadAnalytics)
           </thead>
           <tbody>
             <tr v-for="c in data.ip_churn" :key="c.mac_address" class="border-t border-outline-variant/15">
-              <td class="py-1.5 font-medium">{{ c.name }}</td>
+              <td class="py-1.5 font-medium">
+                <button
+                  type="button"
+                  @click="$router.push({ path: '/', query: { mac: c.mac_address } })"
+                  class="text-primary hover:underline cursor-pointer"
+                >
+                  {{ c.name || c.mac_address }}
+                </button>
+              </td>
               <td class="py-1.5 font-mono text-on-surface-variant">{{ c.ips }}</td>
             </tr>
           </tbody>
@@ -117,8 +175,16 @@ onMounted(loadAnalytics)
           </thead>
           <tbody>
             <tr v-for="f in data.flapping" :key="f.mac_address" class="border-t border-outline-variant/15">
-              <td class="py-1.5 font-mono">{{ f.mac_address }}</td>
-              <td class="py-1.5 font-bold text-amber-400">{{ f.offline_transitions }}</td>
+              <td class="py-1.5 font-mono">
+                <button
+                  type="button"
+                  @click="$router.push({ path: '/', query: { mac: f.mac_address } })"
+                  class="text-primary hover:underline cursor-pointer"
+                >
+                  {{ f.mac_address }}
+                </button>
+              </td>
+              <td class="py-1.5 font-bold text-amber-700">{{ f.offline_transitions }}</td>
             </tr>
           </tbody>
         </table>

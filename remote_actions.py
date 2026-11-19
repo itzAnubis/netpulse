@@ -7,12 +7,16 @@ import base64
 import ipaddress
 import os
 import re
+import subprocess
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import scanner
 from utils import normalize_mac
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_VALID_BROWSERS = {"chrome", "edge", "ie"}
+_VALID_WINDOW_MODES = {"normal", "maximized", "fullscreen", "kiosk", "app"}
 _FORBIDDEN_URL_CHARS = ('"', "'", "`", "\r", "\n", "\t", "\x00")
 
 
@@ -418,7 +422,12 @@ try {
     $winrmErr = $_.Exception.Message
     try {
         # WMI fallback (Win32_Process.Create) when WinRM is unreachable
-        $wmiInner = "& { " + $remoteScript.ToString() + " } '$browser' '$targetUrl' '$windowMode' '$incognito' '$closeExisting'"
+        $bEsc = $browser -replace "'", "''"
+        $uEsc = $targetUrl -replace "'", "''"
+        $wEsc = $windowMode -replace "'", "''"
+        $iEsc = $incognito -replace "'", "''"
+        $cEsc = $closeExisting -replace "'", "''"
+        $wmiInner = "& { " + $remoteScript.ToString() + " } '$bEsc' '$uEsc' '$wEsc' '$iEsc' '$cEsc'"
         $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($wmiInner))
         $wmiCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded"
         $wmiRes = Invoke-WmiMethod -ComputerName $targetIp -Credential $cred -Class Win32_Process -Name Create -ArgumentList $wmiCmd -ErrorAction Stop
@@ -527,6 +536,7 @@ _REMOTE_SLEEP_PS_B64 = base64.b64encode(_REMOTE_SLEEP_PS.encode("utf-16le")).dec
 
 async def _run_encoded_ps(b64_script: str, env: Dict[str, str], timeout_sec: float) -> Dict[str, Any]:
     """Executes an encoded PowerShell script and requires explicit OK: confirmation."""
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "powershell.exe",
@@ -540,6 +550,7 @@ async def _run_encoded_ps(b64_script: str, env: Dict[str, str], timeout_sec: flo
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            creationflags=_CREATE_NO_WINDOW,
         )
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(),
@@ -560,6 +571,12 @@ async def _run_encoded_ps(b64_script: str, env: Dict[str, str], timeout_sec: flo
             err_msg = stderr_txt or stdout_txt or f"PowerShell exited with code {proc.returncode} without OK confirmation"
         return {"ok": False, "message": re.sub(r"\s+", " ", err_msg)[:400]}
     except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         return {"ok": False, "message": f"Timed out after {int(timeout_sec)}s waiting for WinRM"}
     except Exception as exc:
         return {"ok": False, "message": str(exc)}
@@ -581,8 +598,23 @@ async def launch_browser_on_host(
     clean_ip = str(ip_address or "").strip()
     if not clean_ip:
         return {"ok": False, "message": "No IP address available"}
+    try:
+        ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return {"ok": False, "message": "Invalid target IP address"}
     if not username or not password:
         return {"ok": False, "message": "Missing remote credentials"}
+
+    clean_browser = str(browser or "chrome").strip().lower()
+    if clean_browser not in _VALID_BROWSERS:
+        return {"ok": False, "message": f"Unsupported browser: {clean_browser}"}
+    clean_mode = str(window_mode or "normal").strip().lower()
+    if clean_mode not in _VALID_WINDOW_MODES:
+        return {"ok": False, "message": f"Unsupported window mode: {clean_mode}"}
+    try:
+        clean_url = build_target_url(url_mode="custom", custom_url=url)
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc)}
 
     env = os.environ.copy()
     env.update(
@@ -590,9 +622,9 @@ async def launch_browser_on_host(
             "NP_TARGET_IP": clean_ip,
             "NP_USER": username,
             "NP_PASS": password,
-            "NP_BROWSER": str(browser or "chrome").strip().lower(),
-            "NP_URL": url,
-            "NP_WINDOW_MODE": str(window_mode or "normal").strip().lower(),
+            "NP_BROWSER": clean_browser,
+            "NP_URL": clean_url,
+            "NP_WINDOW_MODE": clean_mode,
             "NP_INCOGNITO": "1" if incognito else "0",
             "NP_CLOSE_EXISTING": "1" if close_existing else "0",
         }
@@ -611,6 +643,10 @@ async def sleep_host(
     clean_ip = str(ip_address or "").strip()
     if not clean_ip:
         return {"ok": False, "message": "No IP address available"}
+    try:
+        ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return {"ok": False, "message": "Invalid target IP address"}
     if not username or not password:
         return {"ok": False, "message": "Missing remote credentials"}
 
@@ -683,20 +719,29 @@ async def sleep_group_members(
 
 async def _ping_once(ip_address: str, timeout_ms: int = 1000) -> bool:
     """Single ICMP echo check used for async Wake & Launch polling."""
+    proc = None
     try:
+        ipaddress.ip_address(str(ip_address).strip())
         proc = await asyncio.create_subprocess_exec(
             "ping",
             "-n",
             "1",
             "-w",
             str(int(timeout_ms)),
-            str(ip_address),
+            str(ip_address).strip(),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            creationflags=_CREATE_NO_WINDOW,
         )
         rc = await asyncio.wait_for(proc.wait(), timeout=(timeout_ms / 1000.0) + 2.0)
         return rc == 0
     except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         return False
 
 
@@ -983,7 +1028,7 @@ _FORBIDDEN_BAT_PW_CHARS = ('"', "'", "%", "^", "&", "|", "<", ">", "\r", "\n", "
 
 def generate_add_user_bat(
     username: str = "netpulse",
-    password: str = "NetPulse@2026",
+    password: str = "",
     hide_from_login: bool = True,
 ) -> str:
     """Generates a Windows 7 & Windows 10 .bat script to create a local admin user for NetPulse."""

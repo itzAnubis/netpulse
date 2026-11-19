@@ -62,12 +62,16 @@ def parse_ping_output(text: str) -> Optional[Dict[str, float]]:
 
 
 async def _measure_host(ip: str, sem: asyncio.Semaphore, count: int, timeout_ms: int):
+    import subprocess as _sp
+
+    create_no_window = getattr(_sp, "CREATE_NO_WINDOW", 0)
     async with sem:
         try:
             proc = await asyncio.create_subprocess_exec(
                 "ping", "-n", str(count), "-w", str(timeout_ms), ip,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                creationflags=create_no_window,
             )
             try:
                 stdout, _ = await asyncio.wait_for(
@@ -75,6 +79,10 @@ async def _measure_host(ip: str, sem: asyncio.Semaphore, count: int, timeout_ms:
                 )
             except asyncio.TimeoutError:
                 proc.kill()
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
                 return ip, None
             text = stdout.decode("latin1", errors="ignore")
             return ip, parse_ping_output(text)

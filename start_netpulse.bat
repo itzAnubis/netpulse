@@ -8,7 +8,8 @@ if %errorlevel%==0 (
     echo Backend is already listening on port 8000.
 ) else (
     echo Starting NetPulse Backend (127.0.0.1:8000)...
-    start "NetPulse API" cmd /k "D:\python\Python314\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8000"
+    if "%NETPULSE_PYTHON%"=="" set "NETPULSE_PYTHON=python"
+    start "NetPulse API" cmd /k ""%NETPULSE_PYTHON%" -m uvicorn api:app --host 127.0.0.1 --port 8000"
     echo Waiting for backend readiness...
     powershell -NoProfile -Command "for ($i=0; $i -lt 20; $i++) { try { $r = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/health/ready' -TimeoutSec 2; if ($r.ready) { Write-Host 'Backend ready.'; exit 0 } } catch {}; Start-Sleep -Milliseconds 500 }; Write-Host 'Warning: Backend did not respond in time.'; exit 0"
 )

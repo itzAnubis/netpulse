@@ -27,7 +27,9 @@ const refreshTick = ref(0)
 const unreadAlerts = ref(0)
 const liveHealth = ref({ running: true, stale: false, jobs: {} })
 const searchOpen = ref(false)
+const sidebarOpen = ref(false)
 let eventSource = null
+let sseErrorCount = 0
 
 provide('refreshTick', refreshTick)
 provide('selectedSubnet', selectedSubnet)
@@ -69,12 +71,15 @@ async function loadHeaderSummary() {
 function startSse() {
   stopSse()
   if (!isAuthenticated.value) return
+  sseErrorCount = 0
   try {
     eventSource = new EventSource('/api/stream/events')
     eventSource.onmessage = (ev) => {
+      sseErrorCount = 0
       try {
         const payload = JSON.parse(ev.data)
         if (payload.unread_alerts !== undefined) unreadAlerts.value = payload.unread_alerts
+        if (payload.unconfirmed_count !== undefined) unconfirmedCount.value = payload.unconfirmed_count
         if (payload.summary) {
           onlineCount.value = payload.summary.online ?? onlineCount.value
           offlineCount.value = payload.summary.offline ?? offlineCount.value
@@ -82,6 +87,21 @@ function startSse() {
         if (payload.live) liveHealth.value = payload.live
       } catch {
         // ignore parse errors
+      }
+    }
+    eventSource.onerror = async () => {
+      sseErrorCount += 1
+      if (sseErrorCount >= 2) {
+        try {
+          const res = await fetch('/api/auth/me', { credentials: 'same-origin' })
+          if (res.status === 401) {
+            stopSse()
+            clearUser()
+            if (route.path !== '/login') router.replace('/login')
+          }
+        } catch {
+          // server unreachable; EventSource will auto-retry
+        }
       }
     }
   } catch {
@@ -165,9 +185,14 @@ onUnmounted(() => {
   </div>
 
   <div v-else class="min-h-screen bg-background text-on-surface">
-    <AppSidebar />
+    <div
+      v-if="sidebarOpen"
+      class="fixed inset-0 bg-black/40 z-40 lg:hidden"
+      @click="sidebarOpen = false"
+    ></div>
+    <AppSidebar :open="sidebarOpen" @close="sidebarOpen = false" />
 
-    <div class="ps-64">
+    <div class="lg:ps-64 transition-[padding]">
       <AppHeader
         v-model:selectedSubnet="selectedSubnet"
         :subnets="subnets"
@@ -179,16 +204,17 @@ onUnmounted(() => {
         :liveHealth="liveHealth"
         @rescan="handleRescan"
         @open-search="searchOpen = true"
+        @toggle-sidebar="sidebarOpen = !sidebarOpen"
       />
 
       <main class="w-full pt-20 bg-background px-gutter min-h-screen">
         <!-- Persistent Unconfirmed Devices Banner -->
         <div
           v-if="unconfirmedCount > 0"
-          class="mt-4 px-4 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-3 text-xs"
+          class="mt-4 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-300 flex items-center justify-between gap-3 text-xs"
         >
-          <div class="flex items-center gap-2 text-amber-300">
-            <span class="material-symbols-outlined text-[18px]">warning</span>
+          <div class="flex items-center gap-2 text-amber-900 font-medium">
+            <span class="material-symbols-outlined text-[18px] text-amber-700">warning</span>
             <span>
               {{
                 lang === 'ar'
@@ -199,7 +225,7 @@ onUnmounted(() => {
           </div>
           <button
             @click="$router.push('/')"
-            class="px-2.5 py-1 rounded bg-amber-500/20 text-amber-200 hover:bg-amber-500/30 font-semibold"
+            class="px-2.5 py-1 rounded bg-amber-200/80 text-amber-950 hover:bg-amber-300 font-semibold cursor-pointer"
           >
             {{ lang === 'ar' ? 'مراجعة الأجهزة' : 'Review Devices' }}
           </button>

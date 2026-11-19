@@ -507,7 +507,7 @@ def test_pc_groups_crud_dpapi_rbac_and_execution(client, monkeypatch):
     assert client.post("/api/auth/login", json={"username": "viewer1", "password": "ViewerPass123!"}).status_code == 200
     assert client.get("/api/groups").status_code == 200
     assert client.get("/api/groups/setup-script").status_code == 200
-    assert client.get("/api/groups/add-user-script").status_code == 403
+    assert client.post("/api/groups/add-user-script", json={"username": "netpulse", "password": "TestPass123!"}).status_code == 403
     assert client.post("/api/groups", json={"name": "Nope"}).status_code == 403
     assert client.put(f"/api/groups/{gid}", json={"name": "Nope"}).status_code == 403
     assert client.delete(f"/api/groups/{gid}").status_code == 403
@@ -524,13 +524,19 @@ def test_pc_groups_crud_dpapi_rbac_and_execution(client, monkeypatch):
     # Log back in as admin and delete group
     client.post("/api/auth/logout")
     assert client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass123!"}).status_code == 200
-    add_user_res = client.get("/api/groups/add-user-script?username=netpulse&password=LabPass123!&hide_from_login=true")
+    add_user_res = client.post(
+        "/api/groups/add-user-script",
+        json={"username": "netpulse", "password": "LabPass123!", "hide_from_login": True},
+    )
     assert add_user_res.status_code == 200
     add_bat = add_user_res.json()["script"]
     assert 'net user "netpulse" "LabPass123!" /add /Y' in add_bat
     assert "S-1-5-32-544" in add_bat
     assert "SpecialAccounts\\UserList" in add_bat
-    assert client.get("/api/groups/add-user-script?username=bad%20user").status_code == 400
+    assert client.post(
+        "/api/groups/add-user-script",
+        json={"username": "bad user", "password": "LabPass123!"},
+    ).status_code == 400
     assert client.delete(f"/api/groups/{gid}").status_code == 200
     assert client.get("/api/groups").json()["groups"] == []
 

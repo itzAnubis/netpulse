@@ -1,29 +1,19 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuth } from '../composables/useAuth'
-import IpDevicesView from '../views/IpDevicesView.vue'
-import PcGroupsView from '../views/PcGroupsView.vue'
-import LatencyMapView from '../views/LatencyMapView.vue'
-import PortScannerView from '../views/PortScannerView.vue'
-import SubnetHealthView from '../views/SubnetHealthView.vue'
-import SettingsView from '../views/SettingsView.vue'
-import UserManualView from '../views/UserManualView.vue'
-import AccessControlView from '../views/AccessControlView.vue'
-import AlertsView from '../views/AlertsView.vue'
-import AnalyticsView from '../views/AnalyticsView.vue'
-import LoginView from '../views/LoginView.vue'
 
 const routes = [
-  { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
-  { path: '/', name: 'ip-devices', component: IpDevicesView },
-  { path: '/groups', name: 'pc-groups', component: PcGroupsView },
-  { path: '/latency', name: 'latency-map', component: LatencyMapView },
-  { path: '/ports', name: 'port-scanner', component: PortScannerView },
-  { path: '/health', name: 'subnet-health', component: SubnetHealthView },
-  { path: '/access', name: 'access-control', component: AccessControlView },
-  { path: '/alerts', name: 'alerts', component: AlertsView },
-  { path: '/analytics', name: 'analytics', component: AnalyticsView },
-  { path: '/manual', name: 'user-manual', component: UserManualView },
-  { path: '/settings', name: 'settings', component: SettingsView },
+  { path: '/login', name: 'login', component: () => import('../views/LoginView.vue'), meta: { public: true } },
+  { path: '/', name: 'ip-devices', component: () => import('../views/IpDevicesView.vue') },
+  { path: '/groups', name: 'pc-groups', component: () => import('../views/PcGroupsView.vue') },
+  { path: '/latency', name: 'latency-map', component: () => import('../views/LatencyMapView.vue') },
+  { path: '/ports', name: 'port-scanner', component: () => import('../views/PortScannerView.vue') },
+  { path: '/health', name: 'subnet-health', component: () => import('../views/SubnetHealthView.vue') },
+  { path: '/access', name: 'access-control', component: () => import('../views/AccessControlView.vue') },
+  { path: '/alerts', name: 'alerts', component: () => import('../views/AlertsView.vue') },
+  { path: '/analytics', name: 'analytics', component: () => import('../views/AnalyticsView.vue') },
+  { path: '/manual', name: 'user-manual', component: () => import('../views/UserManualView.vue') },
+  { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },
+  { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 
 const router = createRouter({
@@ -37,10 +27,11 @@ router.beforeEach(async (to) => {
     await fetchAuth()
   }
   if (!to.meta.public && !isAuthenticated.value) {
-    return { path: '/login' }
+    return { path: '/login', query: to.fullPath && to.fullPath !== '/' ? { redirect: to.fullPath } : {} }
   }
   if (to.path === '/login' && isAuthenticated.value) {
-    return { path: '/' }
+    const dest = typeof to.query.redirect === 'string' && to.query.redirect.startsWith('/') ? to.query.redirect : '/'
+    return { path: dest }
   }
   return true
 })

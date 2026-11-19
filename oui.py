@@ -197,7 +197,8 @@ def load_oui_csv() -> int:
     try:
         stat = OUI_FILE.stat()
         fingerprint = f"{stat.st_size}:{int(stat.st_mtime)}"
-        with sqlite3.connect(DB_FILE, timeout=10) as conn:
+        from contextlib import closing
+        with closing(sqlite3.connect(DB_FILE, timeout=10)) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "CREATE TABLE IF NOT EXISTS oui_meta (key TEXT PRIMARY KEY, value TEXT)"
@@ -256,6 +257,25 @@ def is_locally_administered(mac: str) -> bool:
     return False
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=4096)
+def _lookup_oui_cache(prefix: str, db_path: str) -> str:
+    from contextlib import closing
+
+    try:
+        with closing(sqlite3.connect(db_path, timeout=10)) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT vendor FROM oui_cache WHERE mac_prefix = ?", (prefix,))
+            row = cursor.fetchone()
+            if row and row[0]:
+                return str(row[0])
+    except Exception:
+        pass
+    return ""
+
+
 def lookup_vendor(mac: str) -> str:
     prefix = _get_clean_prefix(mac)
     if not prefix:
@@ -268,15 +288,9 @@ def lookup_vendor(mac: str) -> str:
     if prefix in OFFLINE_OUI:
         return OFFLINE_OUI[prefix]
 
-    # 2. Check the bundled/offline SQLite OUI cache
-    try:
-        with sqlite3.connect(DB_FILE, timeout=10) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT vendor FROM oui_cache WHERE mac_prefix = ?", (prefix,))
-            row = cursor.fetchone()
-            if row and row[0]:
-                return row[0]
-    except Exception:
-        pass
+    # 2. Check the bundled/offline SQLite OUI cache (memoized per DB path)
+    cached = _lookup_oui_cache(prefix, str(DB_FILE))
+    if cached:
+        return cached
 
     return "Generic Device"

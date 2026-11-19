@@ -1,3 +1,4 @@
+from contextlib import closing
 """Event-driven alerting with deduplication, acknowledgement, and snoozing.
 
 Offline-only by design: alerts are stored in SQLite (`alerts` table) and
@@ -35,7 +36,7 @@ def raise_alert(
     now = _now_str(now_dt)
     cutoff = _now_str(now_dt - timedelta(minutes=dedupe_minutes))
 
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(sqlite3.connect(config.DB_FILE, timeout=10)) as conn:
         # Check if device/key is currently snoozed
         snoozed = conn.execute(
             """
@@ -78,7 +79,7 @@ def raise_alert(
 
 def list_alerts(include_acknowledged: bool = False, limit: int = 100) -> List[Dict[str, Any]]:
     where = "" if include_acknowledged else "WHERE acknowledged = 0"
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(sqlite3.connect(config.DB_FILE, timeout=10)) as conn:
         rows = conn.execute(
             f"""
             SELECT id, dedupe_key, severity, category, title, message,
@@ -101,7 +102,7 @@ def list_alerts(include_acknowledged: bool = False, limit: int = 100) -> List[Di
 
 def unread_count() -> int:
     now = _now_str()
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(sqlite3.connect(config.DB_FILE, timeout=10)) as conn:
         row = conn.execute(
             """
             SELECT COUNT(*) FROM alerts
@@ -114,7 +115,7 @@ def unread_count() -> int:
 
 def acknowledge_alert(alert_id: int, username: str) -> bool:
     now = _now_str()
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(sqlite3.connect(config.DB_FILE, timeout=10)) as conn:
         cur = conn.execute(
             """
             UPDATE alerts
@@ -129,7 +130,7 @@ def acknowledge_alert(alert_id: int, username: str) -> bool:
 
 def acknowledge_all(username: str) -> int:
     now = _now_str()
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(sqlite3.connect(config.DB_FILE, timeout=10)) as conn:
         cur = conn.execute(
             """
             UPDATE alerts
@@ -144,7 +145,7 @@ def acknowledge_all(username: str) -> int:
 
 def snooze_alert(alert_id: int, minutes: int = 60) -> bool:
     until = _now_str(datetime.now() + timedelta(minutes=max(5, minutes)))
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(sqlite3.connect(config.DB_FILE, timeout=10)) as conn:
         cur = conn.execute(
             "UPDATE alerts SET snoozed_until = ?, acknowledged = 1 WHERE id = ?",
             (until, int(alert_id)),

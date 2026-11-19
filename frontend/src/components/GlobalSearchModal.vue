@@ -14,12 +14,14 @@ const { lang } = useI18n()
 const query = ref('')
 const devices = ref([])
 const inputRef = ref(null)
+const activeIndex = ref(0)
 
 watch(
   () => props.open,
   async (val) => {
     if (val) {
       query.value = ''
+      activeIndex.value = 0
       try {
         const res = await apiGet('/api/devices')
         devices.value = res.devices || []
@@ -31,6 +33,25 @@ watch(
     }
   }
 )
+
+watch(query, () => {
+  activeIndex.value = 0
+})
+
+function onKeyDown(e) {
+  if (e.key === 'Escape') {
+    emit('close')
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    if (filtered.value.length) activeIndex.value = (activeIndex.value + 1) % filtered.value.length
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    if (filtered.value.length) activeIndex.value = (activeIndex.value - 1 + filtered.value.length) % filtered.value.length
+  } else if (e.key === 'Enter' && filtered.value[activeIndex.value]) {
+    e.preventDefault()
+    pick(filtered.value[activeIndex.value])
+  }
+}
 
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -65,8 +86,11 @@ function pick(dev) {
 <template>
   <div
     v-if="open"
+    role="dialog"
+    aria-modal="true"
     class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-24 p-4"
     @click.self="emit('close')"
+    @keydown="onKeyDown"
   >
     <div class="w-full max-w-xl bg-surface-container-low border border-outline-variant/30 rounded-xl shadow-2xl overflow-hidden">
       <div class="flex items-center gap-2 px-4 py-3 border-b border-outline-variant/20">
@@ -76,7 +100,6 @@ function pick(dev) {
           v-model="query"
           :placeholder="lang === 'ar' ? 'بحث بالاسم، IP، MAC، الشركة، أو الوسم...' : 'Search name, IP, MAC, vendor, tag...'"
           class="w-full bg-transparent text-sm text-on-surface focus:outline-none"
-          @keydown.esc="emit('close')"
         />
         <kbd class="text-[10px] px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-on-surface-variant">ESC</kbd>
       </div>
@@ -85,10 +108,12 @@ function pick(dev) {
           {{ lang === 'ar' ? 'لا توجد نتائج مطابقة' : 'No matching devices' }}
         </div>
         <button
-          v-for="d in filtered"
+          v-for="(d, idx) in filtered"
           :key="d.mac_address"
           @click="pick(d)"
-          class="w-full px-4 py-2.5 text-start hover:bg-surface-container flex items-center justify-between gap-3"
+          @mouseenter="activeIndex = idx"
+          class="w-full px-4 py-2.5 text-start flex items-center justify-between gap-3 cursor-pointer"
+          :class="idx === activeIndex ? 'bg-primary/10' : 'hover:bg-surface-container'"
         >
           <div>
             <div class="text-xs font-semibold text-on-surface">
@@ -100,7 +125,7 @@ function pick(dev) {
           </div>
           <span
             class="px-2 py-0.5 rounded text-[10px] font-semibold"
-            :class="d.status === 'Online' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-surface-container-highest text-on-surface-variant'"
+            :class="d.status === 'Online' ? 'bg-emerald-100 text-emerald-800' : 'bg-surface-container-highest text-on-surface-variant'"
           >
             {{ d.status }}
           </span>

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 import math
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -514,36 +515,41 @@ async def run_scan(req: ScanRequest = ScanRequest(), user: Dict[str, str] = Depe
         valid_strs = [str(n) for n in valid_nets]
         active_records, free_records, all_hosts = await scanner.scan_multiple_subnets(valid_strs)
 
-        diff = db.compute_scan_diff(active_records, set(all_hosts))
-        db.upsert_devices(active_records, set(all_hosts))
-        db.save_free_ips(free_records, valid_strs)
-        db.record_device_status_history()
+        def _persist_scan() -> Dict[str, Any]:
+            d = db.compute_scan_diff(active_records, set(all_hosts))
+            db.upsert_devices(active_records, set(all_hosts))
+            db.save_free_ips(free_records, valid_strs)
+            db.record_device_status_history()
+            return d
+
+        diff = await asyncio.to_thread(_persist_scan)
     finally:
         monitor.scan_lock.release()
 
-    for mac, ip in diff.get("new_devices", []):
-        db.log_event("INFO", "device_new", f"New device {ip}", mac_address=mac, ip_address=ip)
-    for mac, ip in diff.get("came_online", []):
-        db.log_event("INFO", "device_online", f"Came online at {ip}", mac_address=mac, ip_address=ip)
-    for mac, ip in diff.get("went_offline", []):
-        db.log_event("INFO", "device_offline", f"Went offline (was {ip})", mac_address=mac, ip_address=ip)
-    for mac, old_ip, new_ip in diff.get("ip_changed", []):
-        db.log_event("WARNING", "ip_changed", f"IP changed {old_ip} -> {new_ip}", mac_address=mac, ip_address=new_ip)
-    for mac, old_name, new_name in diff.get("hostname_changed", []):
-        db.log_event("INFO", "hostname_changed", f"Hostname changed {old_name} -> {new_name}", mac_address=mac)
+    def _post_scan_side_effects() -> tuple:
+        for mac, ip in diff.get("new_devices", []):
+            db.log_event("INFO", "device_new", f"New device {ip}", mac_address=mac, ip_address=ip)
+        for mac, ip in diff.get("came_online", []):
+            db.log_event("INFO", "device_online", f"Came online at {ip}", mac_address=mac, ip_address=ip)
+        for mac, ip in diff.get("went_offline", []):
+            db.log_event("INFO", "device_offline", f"Went offline (was {ip})", mac_address=mac, ip_address=ip)
+        for mac, old_ip, new_ip in diff.get("ip_changed", []):
+            db.log_event("WARNING", "ip_changed", f"IP changed {old_ip} -> {new_ip}", mac_address=mac, ip_address=new_ip)
+        for mac, old_name, new_name in diff.get("hostname_changed", []):
+            db.log_event("INFO", "hostname_changed", f"Hostname changed {old_name} -> {new_name}", mac_address=mac)
 
-    db.log_event(
-        "INFO",
-        "scan",
-        f"Scanned {', '.join(valid_strs)}: {len(active_records)} online, {len(free_records)} free",
-    )
+        db.log_event(
+            "INFO",
+            "scan",
+            f"Scanned {', '.join(valid_strs)}: {len(active_records)} online, {len(free_records)} free",
+        )
+        a_raised = alerts.evaluate_scan_alerts(diff)
+        q_actions = quarantine.evaluate_new_devices(diff.get("new_devices", []))
+        notify = bool(diff.get("new_devices") and db.get_setting("notify_new_devices", "off") == "on")
+        return a_raised, q_actions, notify
 
-    alerts_raised = alerts.evaluate_scan_alerts(diff)
-    quarantine_actions = quarantine.evaluate_new_devices(diff.get("new_devices", []))
-
-    notify_triggered = False
-    if diff.get("new_devices") and db.get_setting("notify_new_devices", "off") == "on":
-        notify_triggered = True
+    alerts_raised, quarantine_actions, notify_triggered = await asyncio.to_thread(_post_scan_side_effects)
+    if notify_triggered:
         try:
             import winsound
             winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -565,13 +571,17 @@ async def run_scan(req: ScanRequest = ScanRequest(), user: Dict[str, str] = Depe
 @app.post("/api/devices/{mac}/ping")
 def ping_device(mac: str, req: PingRequest = PingRequest(), user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
     detail = db.get_device_detail(mac)
-    ip = req.ip
+    ip = (req.ip or "").strip()
     if not ip and detail:
         ips_df = detail["ip_history"]
         if not ips_df.empty:
-            ip = str(ips_df.iloc[0]["ip_address"])
+            ip = str(ips_df.iloc[0]["ip_address"]).strip()
     if not ip:
         raise HTTPException(status_code=400, detail="No IP address available for device")
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid IP address")
 
     count = req.count or db.get_setting_int("ping_count", 4)
     res = scanner.run_live_ping(ip, count=max(1, min(count, 20)))
@@ -674,8 +684,12 @@ def download_rdp(mac: str, ip: Optional[str] = Query(default=None), user: Dict[s
             target_ip = str(ips_df.iloc[0]["ip_address"] or "").strip()
     if not target_ip:
         raise HTTPException(status_code=400, detail="No IP address available for RDP file")
+    try:
+        ipaddress.ip_address(target_ip)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid IP address")
 
-    username = str(dev.get("remote_user") or "").strip()
+    username = re.sub(r"[\r\n\x00]", "", str(dev.get("remote_user") or "")).strip()
     lines = [
         f"full address:s:{target_ip}",
         "prompt for credentials:i:1",
@@ -794,23 +808,27 @@ def get_group_setup_script(user: Dict[str, str] = Depends(auth.require_user)) ->
     }
 
 
-@app.get("/api/groups/add-user-script")
-def get_add_user_script(
-    username: str = Query(default="netpulse"),
-    password: str = Query(default="NetPulse@2026"),
-    hide_from_login: bool = Query(default=True),
+class AddUserScriptRequest(BaseModel):
+    username: str = "netpulse"
+    password: str
+    hide_from_login: bool = True
+
+
+@app.post("/api/groups/add-user-script")
+def generate_add_user_script_endpoint(
+    req: AddUserScriptRequest,
     user: Dict[str, str] = Depends(auth.require_admin),
 ) -> Dict[str, Any]:
     try:
         script = remote_actions.generate_add_user_bat(
-            username=username,
-            password=password,
-            hide_from_login=hide_from_login,
+            username=req.username,
+            password=req.password,
+            hide_from_login=req.hide_from_login,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {
-        "filename": f"netpulse_add_{username.strip() or 'user'}.bat",
+        "filename": f"netpulse_add_{req.username.strip() or 'user'}.bat",
         "script": script,
     }
 
@@ -1105,10 +1123,11 @@ def get_latency_map(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[s
         except ValueError:
             subnet_str = "unknown"
 
+        tag_list = [t.strip() for t in str(d.get("tags") or "").split(",") if t.strip()]
         is_infra = proximity.is_infrastructure(
             vendor=str(d.get("vendor") or ""),
             hostname=str(d.get("custom_name") or d.get("hostname") or ""),
-            tags=str(d.get("tags") or ""),
+            tags=tag_list,
         )
 
         nodes.append(
@@ -1277,22 +1296,27 @@ async def scan_host_ports(req: PortScanRequest, user: Dict[str, str] = Depends(a
         ]
 
     open_ports = [r["port"] for r in results if r["state"] == "OPEN"]
-    dev_index = db.get_device_index()
-    dev_meta = dev_index.get("by_ip", {}).get(ip, {})
-    mac = str(dev_meta.get("mac_address") or "")
-    tags = str(dev_meta.get("tags") or "")
 
-    db.save_port_audit(ip, mac, open_ports)
-    baseline = db.get_port_baseline(ip, open_ports)
-    alerts.evaluate_port_alerts(ip, mac, open_ports, baseline.get("newly_open", []), tags=tags)
+    def _record_port_scan() -> Dict[str, Any]:
+        dev_index = db.get_device_index()
+        dev_meta = dev_index.get("by_ip", {}).get(ip, {})
+        mac = str(dev_meta.get("mac_address") or "")
+        tags = str(dev_meta.get("tags") or "")
 
-    db.log_event(
-        "INFO",
-        "port_scan",
-        f"Port audit on {ip}: {len(open_ports)}/{len(results)} open",
-        mac_address=mac,
-        ip_address=ip,
-    )
+        db.save_port_audit(ip, mac, open_ports)
+        bl = db.get_port_baseline(ip, open_ports)
+        alerts.evaluate_port_alerts(ip, mac, open_ports, bl.get("newly_open", []), tags=tags)
+
+        db.log_event(
+            "INFO",
+            "port_scan",
+            f"Port audit on {ip}: {len(open_ports)}/{len(results)} open",
+            mac_address=mac,
+            ip_address=ip,
+        )
+        return bl
+
+    baseline = await asyncio.to_thread(_record_port_scan)
     return {"ip": ip, "results": results, "baseline": baseline}
 
 
@@ -1445,9 +1469,9 @@ def get_settings(user: Dict[str, str] = Depends(auth.require_user)) -> Dict[str,
         "quarantine_enabled": db.get_setting("quarantine_enabled", "off"),
         "quarantine_dry_run": db.get_setting("quarantine_dry_run", "on"),
         "quarantine_vendor_allowlist": db.get_setting("quarantine_vendor_allowlist", ""),
-        "snmp_community": db.get_setting("snmp_community", ""),
     }
     if user.get("role") == "admin":
+        data["snmp_community"] = db.get_setting("snmp_community", "")
         data["db_path"] = str(config.DB_FILE)
     return data
 
@@ -1708,7 +1732,7 @@ def export_devices(
     if include_credentials and user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Only admins can export credentials")
 
-    df = db.get_all_devices()
+    df = db.get_all_devices(include_secrets=include_credentials)
     if not include_credentials and not df.empty and "remote_password" in df.columns:
         df = df.copy()
         df["remote_password"] = df["remote_password"].apply(lambda x: "••••••" if x else "")
@@ -1724,14 +1748,18 @@ def export_devices(
             headers={"Content-Disposition": f'attachment; filename="netpulse_devices_{ts_tag}.docx"'},
         )
     if fmt == "xlsx":
-        buf = exporter.generate_excel_report(df, subnet_info, include_credentials=include_credentials)
+        df_free = db.get_cached_free_ips()
+        buf = exporter.generate_excel_report(df, df_free, subnet_info, include_credentials=include_credentials)
         return StreamingResponse(
             buf,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="netpulse_devices_{ts_tag}.xlsx"'},
         )
     if fmt == "csv":
-        csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+        safe_df = df.copy()
+        for col in safe_df.columns:
+            safe_df[col] = safe_df[col].apply(exporter.sanitize_spreadsheet_cell)
+        csv_bytes = safe_df.to_csv(index=False).encode("utf-8-sig")
         return Response(
             content=csv_bytes,
             media_type="text/csv; charset=utf-8",
@@ -1740,19 +1768,24 @@ def export_devices(
     raise HTTPException(status_code=400, detail="Unsupported export format. Use docx, xlsx, or csv.")
 
 
+_MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
 @app.post("/api/import/devices")
 async def import_devices(
     file: UploadFile = File(...),
     user: Dict[str, str] = Depends(auth.require_admin),
 ) -> Dict[str, Any]:
-    raw = await file.read()
+    raw = await file.read(_MAX_CSV_UPLOAD_BYTES + 1)
+    if len(raw) > _MAX_CSV_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="CSV file exceeds maximum allowed size (10 MB)")
     try:
-        df = pd.read_csv(io.BytesIO(raw))
+        df = await asyncio.to_thread(pd.read_csv, io.BytesIO(raw))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid CSV file: {exc}")
-    updated, inserted = db.import_devices_from_df(df)
-    db.log_event("INFO", "import", f"Imported CSV: {inserted} inserted, {updated} updated")
-    return {"ok": True, "inserted": inserted, "updated": updated}
+    imported, skipped = await asyncio.to_thread(db.import_devices_from_df, df)
+    await asyncio.to_thread(db.log_event, "INFO", "import", f"Imported CSV: {imported} imported, {skipped} skipped")
+    return {"ok": True, "imported": imported, "skipped": skipped}
 
 
 # ----------------- TIER 1 & TIER 2 ROUTES -----------------
@@ -1889,15 +1922,23 @@ def prune_preview(
 
 @app.get("/api/stream/events")
 async def stream_events(request: Request, user: Dict[str, str] = Depends(auth.require_user)):
+    token = request.cookies.get(auth.SESSION_COOKIE_NAME, "")
+
+    def _collect_payload() -> Dict[str, Any]:
+        return {
+            "unread_alerts": alerts.unread_count(),
+            "unconfirmed_count": len(db.get_unconfirmed_devices()),
+            "summary": db.get_inventory_summary(),
+            "live": monitor.get_live_health(),
+        }
+
     async def event_gen():
         while True:
             if await request.is_disconnected():
                 break
-            payload = {
-                "unread_alerts": alerts.unread_count(),
-                "summary": db.get_inventory_summary(),
-                "live": monitor.get_live_health(),
-            }
+            if not await asyncio.to_thread(auth.validate_session, token):
+                break
+            payload = await asyncio.to_thread(_collect_payload)
             yield f"data: {json.dumps(payload)}\n\n"
             await asyncio.sleep(5)
 
@@ -1905,7 +1946,7 @@ async def stream_events(request: Request, user: Dict[str, str] = Depends(auth.re
 
 
 # Serve built Vue frontend if dist/ exists (single-command production mode)
-_DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
+_DIST_DIR = (Path(__file__).resolve().parent / "frontend" / "dist").resolve()
 if _DIST_DIR.exists():
     app.mount("/assets", StaticFiles(directory=_DIST_DIR / "assets"), name="assets")
 
@@ -1913,7 +1954,13 @@ if _DIST_DIR.exists():
     def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found")
-        candidate = _DIST_DIR / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(candidate)
+        if full_path:
+            try:
+                candidate = (_DIST_DIR / full_path).resolve()
+            except (OSError, ValueError):
+                raise HTTPException(status_code=404, detail="Not found")
+            if not candidate.is_relative_to(_DIST_DIR):
+                raise HTTPException(status_code=404, detail="Not found")
+            if candidate.is_file():
+                return FileResponse(candidate)
         return FileResponse(_DIST_DIR / "index.html")

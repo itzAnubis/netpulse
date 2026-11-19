@@ -148,6 +148,19 @@ def generate_word_report(
     return buffer
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_spreadsheet_cell(val) -> str:
+    """Neutralize spreadsheet formula injection in CSV/Excel exports."""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    text = str(val)
+    if text and text[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
 def generate_excel_report(
     df_devices: pd.DataFrame,
     df_free: pd.DataFrame,
@@ -226,7 +239,7 @@ def generate_excel_report(
                 r.get("last_seen", ""),
             ]
             for col_idx, val in enumerate(entries, start=1):
-                cell = ws_dev.cell(row=row_pos, column=col_idx, value=str(val) if pd.notna(val) else "")
+                cell = ws_dev.cell(row=row_pos, column=col_idx, value=sanitize_spreadsheet_cell(val))
                 cell.border = thin_border
                 cell.alignment = Alignment(vertical="center")
                 if idx % 2 == 1:
@@ -273,7 +286,7 @@ def generate_excel_report(
         for idx, r in df_free.iterrows():
             entries = [r.get("ip_address", ""), r.get("subnet", ""), r.get("last_checked", "")]
             for col_idx, val in enumerate(entries, start=1):
-                cell = ws_free.cell(row=f_row_pos, column=col_idx, value=str(val) if pd.notna(val) else "")
+                cell = ws_free.cell(row=f_row_pos, column=col_idx, value=sanitize_spreadsheet_cell(val))
                 cell.border = thin_border
                 cell.alignment = Alignment(vertical="center")
                 if idx % 2 == 1:

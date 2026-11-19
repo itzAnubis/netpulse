@@ -196,6 +196,10 @@ async function toggleUserDisabled(u) {
 }
 
 async function removeUser(u) {
+  const msg = lang.value === 'ar'
+    ? `هل تريد حذف المستخدم "${u.username}" نهائياً؟`
+    : `Permanently delete user "${u.username}"?`
+  if (!window.confirm(msg)) return
   try {
     await apiDelete(`/api/users/${u.username}`)
     await loadUsers()
@@ -375,7 +379,7 @@ onMounted(loadSettings)
           <input type="checkbox" v-model="restoreConfirm" />
           {{ lang === 'ar' ? 'أؤكد استبدال قاعدة البيانات الحالية' : 'I confirm replacing the live database' }}
         </label>
-        <button @click="restoreBackup" :disabled="!selectedBackup || !restoreConfirm" class="px-4 py-2 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-semibold disabled:opacity-40">
+        <button @click="restoreBackup" :disabled="!selectedBackup || !restoreConfirm" class="px-4 py-2 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 text-xs font-semibold disabled:opacity-40 cursor-pointer">
           {{ lang === 'ar' ? 'استعادة الآن' : 'Restore Selected' }}
         </button>
       </div>
@@ -387,9 +391,9 @@ onMounted(loadSettings)
             <option value="offline_devices">{{ lang === 'ar' ? 'الأجهزة غير المتصلة القديمة' : 'Stale Offline Devices' }}</option>
             <option value="events">{{ lang === 'ar' ? 'سجل الأحداث القديم' : 'Old Audit Events' }}</option>
           </select>
-          <button @click="loadPrunePreview" class="px-3 py-2 rounded-lg bg-surface-container text-xs">Preview</button>
+          <button @click="loadPrunePreview" class="px-3 py-2 rounded-lg bg-surface-container text-xs cursor-pointer">Preview</button>
         </div>
-        <div v-if="prunePreviewCount !== null" class="text-xs text-amber-300">
+        <div v-if="prunePreviewCount !== null" class="text-xs font-semibold text-amber-800">
           {{ lang === 'ar' ? `عدد السجلات المطابقة للحذف: ${prunePreviewCount}` : `Records matching deletion: ${prunePreviewCount}` }}
         </div>
         <label class="flex items-center gap-2 text-xs text-on-surface-variant cursor-pointer">

@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 from typing import Any, Dict, Optional
 
+import access_control
 import alerts
 import config
 import db
@@ -34,7 +35,7 @@ def _now_str() -> str:
 
 def _record_heartbeat(job_name: str, duration_ms: float, status: str = "ok", message: str = "") -> None:
     try:
-        with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+        with db.db_conn() as conn:
             conn.execute(
                 """
                 INSERT INTO monitor_heartbeat (job_name, last_run, duration_ms, status, message)
@@ -47,7 +48,6 @@ def _record_heartbeat(job_name: str, duration_ms: float, status: str = "ok", mes
                 """,
                 (job_name, _now_str(), round(duration_ms, 1), status, message[:300]),
             )
-            conn.commit()
     except Exception:
         pass
 
@@ -149,14 +149,42 @@ def _run_sessions_sample() -> None:
     try:
         idx = db.get_device_index()
         snap = sessions.get_snapshot(device_index=idx)
+        clients = snap.get("clients", [])
+        if clients:
+            db.record_service_clients(clients)
         _record_heartbeat(
             "sessions_sample",
             (time.monotonic() - t0) * 1000,
             "ok",
-            f"{len(snap.get('clients', []))} client(s)",
+            f"{len(clients)} client(s)",
         )
     except Exception as exc:
         _record_heartbeat("sessions_sample", (time.monotonic() - t0) * 1000, "error", str(exc))
+
+
+def _run_auto_reconcile() -> None:
+    t0 = time.monotonic()
+    try:
+        if not access_control.is_admin():
+            _record_heartbeat("policy_reconcile", (time.monotonic() - t0) * 1000, "skipped", "Not elevated")
+            return
+        policies = db.get_enabled_access_policies()
+        applied = 0
+        for p in policies:
+            ip = str(p.get("ip_address") or "").strip()
+            mac = str(p.get("mac_address") or "").strip()
+            if ip and mac:
+                ok, _ = access_control.block_device(mac, ip)
+                if ok:
+                    applied += 1
+        _record_heartbeat(
+            "policy_reconcile",
+            (time.monotonic() - t0) * 1000,
+            "ok",
+            f"Reconciled {applied}/{len(policies)} policies",
+        )
+    except Exception as exc:
+        _record_heartbeat("policy_reconcile", (time.monotonic() - t0) * 1000, "error", str(exc))
 
 
 def _scheduler_loop() -> None:
@@ -166,6 +194,7 @@ def _scheduler_loop() -> None:
         "latency_sweep": 0.0,
         "conflict_check": 0.0,
         "sessions_sample": 0.0,
+        "policy_reconcile": 0.0,
     }
     while not _stop_event.is_set():
         now = time.monotonic()
@@ -175,6 +204,7 @@ def _scheduler_loop() -> None:
         lat_min = db.get_setting_int("auto_latency_minutes", 0)
         conf_min = db.get_setting_int("auto_conflict_minutes", 1)
         sess_sec = db.get_setting_int("auto_sessions_seconds", 30)
+        auto_rec = db.get_setting("auto_reconcile", "off") == "on"
 
         if scan_min > 0 and (now - last_run["inventory_scan"]) >= scan_min * 60:
             last_run["inventory_scan"] = now
@@ -191,6 +221,10 @@ def _scheduler_loop() -> None:
         if sess_sec > 0 and (now - last_run["sessions_sample"]) >= sess_sec:
             last_run["sessions_sample"] = now
             _run_sessions_sample()
+
+        if auto_rec and (now - last_run["policy_reconcile"]) >= 300:
+            last_run["policy_reconcile"] = now
+            _run_auto_reconcile()
 
         _stop_event.wait(5.0)
 
@@ -215,7 +249,7 @@ def get_live_health() -> Dict[str, Any]:
     stale = (not is_alive) or (_last_loop_tick > 0 and (time.monotonic() - _last_loop_tick) > 90)
     jobs: Dict[str, Any] = {}
     try:
-        with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+        with db.db_conn() as conn:
             rows = conn.execute(
                 "SELECT job_name, last_run, duration_ms, status, message FROM monitor_heartbeat"
             ).fetchall()

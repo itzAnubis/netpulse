@@ -1,10 +1,12 @@
 <script setup>
 import { ref, computed, onMounted, inject, watch } from 'vue'
 import { apiGet, apiPost } from '../api/client'
+import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
 import { ipInCidr } from '../utils/network'
 
+const { isAdmin } = useAuth()
 const { t, lang } = useI18n()
 const { showToast } = useToast()
 const refreshTick = inject('refreshTick')
@@ -210,6 +212,7 @@ watch(() => refreshTick?.value, fetchLatency)
         </button>
 
         <button
+          v-if="isAdmin"
           type="button"
           @click="runSweep"
           :disabled="sweeping"
@@ -476,6 +479,7 @@ watch(() => refreshTick?.value, fetchLatency)
           </div>
 
           <button
+            v-if="isAdmin"
             type="button"
             @click="pingSelected"
             class="flex items-center justify-center gap-1.5 py-2 px-space-sm rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-secondary transition-colors shadow-sm cursor-pointer"

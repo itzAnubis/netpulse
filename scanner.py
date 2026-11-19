@@ -14,46 +14,68 @@ from config import (
 from oui import lookup_vendor
 from utils import normalize_mac
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 async def _ping_host(ip: str, sem: asyncio.Semaphore) -> None:
     async with sem:
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "ping", "-n", "1", "-w", str(PING_TIMEOUT_MS), str(ip),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
             )
-            await proc.wait()
+            await asyncio.wait_for(proc.wait(), timeout=(PING_TIMEOUT_MS / 1000.0) + 3.0)
         except Exception:
-            pass
+            if proc is not None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
 
 
-async def resolve_windows_name(ip: str) -> str:
-    # 1. NetBIOS / nbtstat
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "nbtstat", "-A", ip,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=NBTSTAT_TIMEOUT_SEC)
-        text = stdout.decode("latin1", errors="ignore")
-        matches = re.findall(r"([A-Za-z0-9_\-\.\$]+)\s+<00>\s+UNIQUE", text, re.IGNORECASE)
-        if matches:
-            return matches[0].strip()
-    except Exception:
-        pass
+async def resolve_windows_name(ip: str, sem: asyncio.Semaphore | None = None) -> str:
+    async def _resolve() -> str:
+        # 1. NetBIOS / nbtstat
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "nbtstat", "-A", ip,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=NBTSTAT_TIMEOUT_SEC)
+            text = stdout.decode("latin1", errors="ignore")
+            matches = re.findall(r"([A-Za-z0-9_\-\.\$]+)\s+<00>\s+UNIQUE", text, re.IGNORECASE)
+            if matches:
+                return matches[0].strip()
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
 
-    # 2. Reverse DNS / LLMNR
-    loop = asyncio.get_running_loop()
-    try:
-        host, _, _ = await asyncio.wait_for(
-            loop.run_in_executor(None, socket.gethostbyaddr, ip),
-            timeout=DNS_TIMEOUT_SEC,
-        )
-        return host
-    except Exception:
-        return "Unknown / Non-Windows"
+        # 2. Reverse DNS / LLMNR
+        loop = asyncio.get_running_loop()
+        try:
+            host, _, _ = await asyncio.wait_for(
+                loop.run_in_executor(None, socket.gethostbyaddr, ip),
+                timeout=DNS_TIMEOUT_SEC,
+            )
+            return host
+        except Exception:
+            return "Unknown / Non-Windows"
+
+    if sem is not None:
+        async with sem:
+            return await _resolve()
+    return await _resolve()
 
 
 def read_arp_cache() -> Dict[str, str]:
@@ -62,7 +84,11 @@ def read_arp_cache() -> Dict[str, str]:
     and preserves real unicast devices (both dynamic and static).
     """
     try:
-        output = subprocess.check_output(["arp", "-a"]).decode("latin1", errors="ignore")
+        output = subprocess.check_output(
+            ["arp", "-a"],
+            timeout=10,
+            creationflags=_CREATE_NO_WINDOW,
+        ).decode("latin1", errors="ignore")
     except Exception:
         return {}
 
@@ -152,7 +178,8 @@ async def scan_multiple_subnets(cidrs: List[str]) -> Tuple[List[Dict[str, str]],
     arp_table = read_arp_cache()
     taken_ips = [ip for ip in all_hosts if ip in arp_table]
 
-    names = await asyncio.gather(*(resolve_windows_name(ip) for ip in taken_ips))
+    name_sem = asyncio.Semaphore(24)
+    names = await asyncio.gather(*(resolve_windows_name(ip, name_sem) for ip in taken_ips))
 
     active_records = []
     for ip, name in zip(taken_ips, names):
@@ -214,7 +241,8 @@ def run_live_ping(ip: str, count: int = 3) -> Dict[str, Any]:
             ["ping", "-n", str(count), "-w", "500", ip],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=max(5, count * 2),
+            creationflags=_CREATE_NO_WINDOW,
         )
         output = proc.stdout
         is_alive = proc.returncode == 0

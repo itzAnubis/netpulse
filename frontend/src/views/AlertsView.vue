@@ -57,7 +57,7 @@ async function ackAll() {
 
 function sevClass(sev) {
   if (sev === 'critical') return 'bg-error/15 text-error border-error/30'
-  if (sev === 'warning') return 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+  if (sev === 'warning') return 'bg-amber-100 text-amber-800 border-amber-300'
   return 'bg-primary/15 text-primary border-primary/30'
 }
 
@@ -109,10 +109,24 @@ onMounted(loadAlerts)
             <span class="text-sm font-semibold text-on-surface">{{ a.title }}</span>
           </div>
           <p class="text-xs text-on-surface-variant">{{ a.message }}</p>
-          <div class="text-[11px] text-on-surface-variant font-mono flex gap-4">
+          <div class="text-[11px] text-on-surface-variant font-mono flex flex-wrap gap-4">
             <span>{{ a.last_seen }}</span>
-            <span v-if="a.mac_address">MAC: {{ a.mac_address }}</span>
-            <span v-if="a.ip_address">IP: {{ a.ip_address }}</span>
+            <button
+              v-if="a.mac_address"
+              type="button"
+              @click="$router.push({ path: '/', query: { mac: a.mac_address } })"
+              class="text-primary hover:underline cursor-pointer"
+            >
+              MAC: {{ a.mac_address }}
+            </button>
+            <button
+              v-if="a.ip_address"
+              type="button"
+              @click="$router.push({ path: '/ports', query: { ip: a.ip_address } })"
+              class="text-primary hover:underline cursor-pointer"
+            >
+              IP: {{ a.ip_address }}
+            </button>
           </div>
         </div>
 

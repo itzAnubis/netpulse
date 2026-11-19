@@ -6,7 +6,10 @@ with current-user scope (dwFlags=0) and zero external dependencies.
 
 import base64
 import ctypes
+import logging
 from ctypes import wintypes
+
+logger = logging.getLogger(__name__)
 
 DPAPI_PREFIX = "dpapi:v1:"
 
@@ -16,6 +19,46 @@ class _DATA_BLOB(ctypes.Structure):
         ("cbData", wintypes.DWORD),
         ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
     ]
+
+
+_LP_DATA_BLOB = ctypes.POINTER(_DATA_BLOB)
+_crypt32 = None
+_kernel32 = None
+
+
+def _get_win32_funcs():
+    global _crypt32, _kernel32
+    if _crypt32 is None:
+        c32 = ctypes.windll.crypt32
+        c32.CryptProtectData.argtypes = [
+            _LP_DATA_BLOB,
+            wintypes.LPCWSTR,
+            _LP_DATA_BLOB,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            _LP_DATA_BLOB,
+        ]
+        c32.CryptProtectData.restype = wintypes.BOOL
+
+        c32.CryptUnprotectData.argtypes = [
+            _LP_DATA_BLOB,
+            ctypes.c_void_p,
+            _LP_DATA_BLOB,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            _LP_DATA_BLOB,
+        ]
+        c32.CryptUnprotectData.restype = wintypes.BOOL
+
+        k32 = ctypes.windll.kernel32
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        k32.LocalFree.restype = ctypes.c_void_p
+
+        _crypt32 = c32
+        _kernel32 = k32
+    return _crypt32, _kernel32
 
 
 def is_encrypted(value: str) -> bool:
@@ -39,8 +82,7 @@ def encrypt_secret(plaintext: str) -> str:
     in_blob, _buf = _bytes_to_blob(raw)
     out_blob = _DATA_BLOB()
 
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32, kernel32 = _get_win32_funcs()
     ok = crypt32.CryptProtectData(
         ctypes.byref(in_blob),
         None,  # szDataDescr
@@ -80,8 +122,7 @@ def decrypt_secret(value: str) -> str:
     in_blob, _buf = _bytes_to_blob(cipher_bytes)
     out_blob = _DATA_BLOB()
 
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32, kernel32 = _get_win32_funcs()
     ok = crypt32.CryptUnprotectData(
         ctypes.byref(in_blob),
         None,
@@ -92,6 +133,7 @@ def decrypt_secret(value: str) -> str:
         ctypes.byref(out_blob),
     )
     if not ok:
+        logger.warning("DPAPI CryptUnprotectData failed (wrong Windows user context or corrupted blob)")
         return ""
 
     try:

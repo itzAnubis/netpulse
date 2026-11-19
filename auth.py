@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,11 +21,19 @@ import config
 SESSION_COOKIE_NAME = "netpulse_session"
 PBKDF2_ITERATIONS = 260_000
 VALID_ROLES = {"admin", "viewer"}
+_DUMMY_SALT_HEX = "00" * 16
+_LAST_SEEN_THROTTLE_SEC = 60
 
 _ip_lock = threading.Lock()
 _ip_attempts: Dict[str, List[float]] = {}
 _IP_WINDOW_SEC = 300
 _IP_MAX_ATTEMPTS = 20
+
+
+def _open_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(config.DB_FILE, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000")
+    return conn
 
 
 def _now_str(dt: Optional[datetime] = None) -> str:
@@ -54,6 +63,15 @@ def check_ip_throttle(ip: str) -> bool:
     """Return True if the IP is allowed to attempt login, False if throttled."""
     now = time.monotonic()
     with _ip_lock:
+        # Evict expired entries periodically to prevent unbounded memory growth
+        if len(_ip_attempts) > 128:
+            stale = [
+                k for k, ts_list in _ip_attempts.items()
+                if not any(now - t < _IP_WINDOW_SEC for t in ts_list)
+            ]
+            for k in stale:
+                _ip_attempts.pop(k, None)
+
         recent = [t for t in _ip_attempts.get(ip, []) if now - t < _IP_WINDOW_SEC]
         if len(recent) >= _IP_MAX_ATTEMPTS:
             _ip_attempts[ip] = recent
@@ -64,7 +82,7 @@ def check_ip_throttle(ip: str) -> bool:
 
 
 def has_any_users() -> bool:
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
     return bool(row and row[0] > 0)
 
@@ -88,7 +106,7 @@ def create_user(username: str, password: str, role: str = "viewer") -> Tuple[boo
     pw_hash, salt_hex, iterations = _hash_password(password)
     now = _now_str()
     try:
-        with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+        with closing(_open_conn()) as conn:
             conn.execute(
                 """
                 INSERT INTO users (username, password_hash, salt, iterations, role, disabled, created_at)
@@ -103,7 +121,7 @@ def create_user(username: str, password: str, role: str = "viewer") -> Tuple[boo
 
 
 def list_users() -> List[Dict[str, Any]]:
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         rows = conn.execute(
             "SELECT username, role, disabled, created_at, last_login FROM users ORDER BY username ASC"
         ).fetchall()
@@ -121,7 +139,7 @@ def list_users() -> List[Dict[str, Any]]:
 
 def set_user_disabled(username: str, disabled: bool) -> bool:
     clean_user = (username or "").strip().lower()
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         cur = conn.execute(
             "UPDATE users SET disabled = ? WHERE username = ?",
             (1 if disabled else 0, clean_user),
@@ -136,7 +154,7 @@ def set_user_role(username: str, role: str) -> Tuple[bool, str]:
     if role not in VALID_ROLES:
         return False, "Role must be 'admin' or 'viewer'."
     clean_user = (username or "").strip().lower()
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         cur = conn.execute(
             "UPDATE users SET role = ? WHERE username = ?",
             (role, clean_user),
@@ -154,7 +172,7 @@ def reset_user_password(username: str, new_password: str) -> Tuple[bool, str]:
         return False, msg
     clean_user = (username or "").strip().lower()
     pw_hash, salt_hex, iterations = _hash_password(new_password)
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         cur = conn.execute(
             "UPDATE users SET password_hash = ?, salt = ?, iterations = ? WHERE username = ?",
             (pw_hash, salt_hex, iterations, clean_user),
@@ -168,7 +186,7 @@ def reset_user_password(username: str, new_password: str) -> Tuple[bool, str]:
 
 def delete_user(username: str) -> bool:
     clean_user = (username or "").strip().lower()
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         conn.execute("DELETE FROM sessions WHERE username = ?", (clean_user,))
         cur = conn.execute("DELETE FROM users WHERE username = ?", (clean_user,))
         conn.commit()
@@ -184,7 +202,7 @@ def authenticate_user(username: str, password: str) -> Tuple[Optional[Dict[str, 
     now_dt = datetime.now()
     now = _now_str(now_dt)
 
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         att = conn.execute(
             "SELECT failures, locked_until FROM login_attempts WHERE username = ?",
             (clean_user,),
@@ -204,6 +222,9 @@ def authenticate_user(username: str, password: str) -> Tuple[Optional[Dict[str, 
         if row and not row[5]:
             computed_hash, _, _ = _hash_password(password, salt_hex=row[2], iterations=int(row[3]))
             valid = hmac.compare_digest(computed_hash, row[1])
+        else:
+            # Constant-time mitigation: still run PBKDF2 when user is missing or disabled
+            _hash_password(password, salt_hex=_DUMMY_SALT_HEX, iterations=PBKDF2_ITERATIONS)
 
         if not valid:
             failures = (att[0] if att else 0) + 1
@@ -222,8 +243,6 @@ def authenticate_user(username: str, password: str) -> Tuple[Optional[Dict[str, 
                 (clean_user, failures, locked_until, now),
             )
             conn.commit()
-            if row and row[5]:
-                return None, "Account is disabled."
             return None, "Invalid username or password."
 
         conn.execute("DELETE FROM login_attempts WHERE username = ?", (clean_user,))
@@ -240,7 +259,7 @@ def create_session(username: str, role: str, ip_address: str = "") -> str:
     now = _now_str(now_dt)
     expires_at = _now_str(now_dt + timedelta(hours=config.AUTH_SESSION_MAX_HOURS))
 
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         conn.execute(
             """
             INSERT INTO sessions (token_hash, username, role, created_at, last_seen, expires_at, ip_address)
@@ -259,7 +278,7 @@ def validate_session(token: str) -> Optional[Dict[str, str]]:
     now_dt = datetime.now()
     now = _now_str(now_dt)
 
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         row = conn.execute(
             """
             SELECT s.token_hash, s.username, u.role, s.last_seen, s.expires_at, u.disabled
@@ -290,8 +309,9 @@ def validate_session(token: str) -> Optional[Dict[str, str]]:
             conn.commit()
             return None
 
-        conn.execute("UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now, token_hash))
-        conn.commit()
+        if not last_seen_dt or (now_dt - last_seen_dt).total_seconds() >= _LAST_SEEN_THROTTLE_SEC:
+            conn.execute("UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now, token_hash))
+            conn.commit()
 
     return {"username": username, "role": role}
 
@@ -300,7 +320,7 @@ def delete_session(token: str) -> None:
     if not token:
         return
     token_hash = _hash_token(token)
-    with sqlite3.connect(config.DB_FILE, timeout=10) as conn:
+    with closing(_open_conn()) as conn:
         conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
         conn.commit()
 

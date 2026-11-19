@@ -76,6 +76,10 @@ async function togglePolicy(p) {
 }
 
 async function removePolicy(p) {
+  const msg = lang.value === 'ar'
+    ? `هل تريد حذف قاعدة الجدار الناري للجهاز ${p.ip_address || p.mac_address}؟`
+    : `Delete firewall policy for ${p.ip_address || p.mac_address}?`
+  if (!window.confirm(msg)) return
   try {
     await apiDelete(`/api/policies/${p.id}`)
     showToast(lang.value === 'ar' ? 'تم حذف القاعدة' : 'Policy deleted', 'info')
@@ -105,8 +109,8 @@ async function reconcile() {
 
 function driftBadge(id) {
   const s = drift.value[id] || drift.value[String(id)] || 'unknown'
-  if (s === 'applied') return { label: lang.value === 'ar' ? 'مطبّق' : 'Applied', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' }
-  if (s === 'missing') return { label: lang.value === 'ar' ? 'مفقود' : 'Missing', cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30' }
+  if (s === 'applied') return { label: lang.value === 'ar' ? 'مطبّق' : 'Applied', cls: 'bg-emerald-100 text-emerald-800 border-emerald-300' }
+  if (s === 'missing') return { label: lang.value === 'ar' ? 'مفقود' : 'Missing', cls: 'bg-amber-100 text-amber-800 border-amber-300' }
   if (s === 'orphaned') return { label: lang.value === 'ar' ? 'يتيم' : 'Orphaned', cls: 'bg-error/15 text-error border-error/30' }
   if (s === 'off') return { label: lang.value === 'ar' ? 'معطّل' : 'Disabled', cls: 'bg-surface-container-highest text-on-surface-variant border-outline-variant/30' }
   return { label: lang.value === 'ar' ? 'غير معروف' : 'Unknown', cls: 'bg-surface-container-highest text-on-surface-variant border-outline-variant/30' }

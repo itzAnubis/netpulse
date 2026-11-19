@@ -133,6 +133,33 @@
   }
 }
 
+/* Compact density mode (toggled via AppHeader) */
+html[data-density="compact"] table td,
+html[data-density="compact"] table th {
+  padding-top: 0.35rem !important;
+  padding-bottom: 0.35rem !important;
+  font-size: 12px;
+}
+
+html[data-density="compact"] main {
+  padding-top: 5rem;
+}
+
+/* Subtle, accessible scrollbars */
 ::-webkit-scrollbar {
-  display: none;
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
 }

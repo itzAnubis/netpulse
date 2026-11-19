@@ -1,7 +1,15 @@
 import { ref, computed } from 'vue'
 import { apiPost } from '../api/client'
+import { useAuth } from './useAuth'
 
-const currentLang = ref('ar')
+const initialLang = (() => {
+  try {
+    const saved = localStorage.getItem('netpulse_lang')
+    if (saved === 'en' || saved === 'ar') return saved
+  } catch {}
+  return 'ar'
+})()
+const currentLang = ref(initialLang)
 
 const AR = {
   // Navigation & Shell
@@ -150,8 +158,14 @@ export function useI18n() {
     const clean = newLang === 'en' ? 'en' : 'ar'
     currentLang.value = clean
     applyDocumentDirection(clean)
+    try {
+      localStorage.setItem('netpulse_lang', clean)
+    } catch {}
     if (persist) {
-      apiPost('/api/settings', { ui_language: clean }).catch(() => {})
+      const { isAdmin } = useAuth()
+      if (isAdmin.value) {
+        apiPost('/api/settings', { ui_language: clean }).catch(() => {})
+      }
     }
   }
 
