@@ -624,3 +624,56 @@ def test_launch_browser_on_host_requires_ok_and_uses_encoded_command(monkeypatch
     assert "NetworkList\\Profiles" in bat
     assert "Address=*+Transport=HTTP" in bat
     assert ":5985" in bat
+
+
+def test_device_wol_sends_every_broadcast_on_every_port(client, monkeypatch):
+    _setup_admin(client)
+    calls = []
+    monkeypatch.setattr(
+        remote_actions.scanner,
+        "get_local_ipv4_broadcasts",
+        lambda refresh=False: ["255.255.255.255", "192.168.1.255"],
+    )
+    monkeypatch.setattr(
+        remote_actions.scanner,
+        "get_local_ipv4_subnets",
+        lambda refresh=False: [("192.168.1.100", 24, "192.168.1.255")],
+    )
+    monkeypatch.setattr(
+        remote_actions.scanner,
+        "send_wake_on_lan",
+        lambda mac, broadcast_ip="255.255.255.255", port=9: calls.append((broadcast_ip, port)) or True,
+    )
+
+    res = client.post("/api/devices/aa-bb-cc-dd-ee-ff/wol")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ok"] is True
+    assert body["mac"] == "aa-bb-cc-dd-ee-ff"
+    assert "192.168.1.255" in body["broadcasts"]
+    assert body["ports"] == [9, 7]
+    assert ("192.168.1.255", 7) in calls
+    assert ("255.255.255.255", 9) in calls
+
+
+def test_device_wol_rejects_an_unusable_mac(client, monkeypatch):
+    _setup_admin(client)
+    monkeypatch.setattr(remote_actions.scanner, "get_local_ipv4_broadcasts", lambda refresh=False: ["255.255.255.255"])
+    monkeypatch.setattr(remote_actions.scanner, "get_local_ipv4_subnets", lambda refresh=False: [])
+    res = client.post("/api/devices/not-a-mac/wol")
+    assert res.status_code == 400
+    assert "Wake-on-LAN" in res.json()["detail"]
+
+
+def test_wol_diagnose_lists_local_broadcasts(client, monkeypatch):
+    _setup_admin(client)
+    monkeypatch.setattr(
+        remote_actions.scanner,
+        "get_local_ipv4_subnets",
+        lambda refresh=False: [("1.55.2.89", 16, "1.55.255.255")],
+    )
+    res = client.get("/api/wol/diagnose")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["subnets"] == [{"ip": "1.55.2.89", "prefix": 16, "broadcast": "1.55.255.255"}]
+    assert "1.55.255.255" in body["broadcasts"]

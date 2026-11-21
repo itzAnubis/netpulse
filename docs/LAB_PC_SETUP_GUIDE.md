@@ -68,7 +68,23 @@ Press **`F10`** → **`Yes`** to Save & Exit.
 4. The script automatically:
    - Disables Windows Fast Startup (`HiberbootEnabled = 0`, which otherwise blocks WoL on Windows 10)
    - Enables wake capability on network adapters (`powercfg -deviceenablewake`)
+   - Enables `Wake on Magic Packet` / `Shutdown Wake-On-Lan` and disables
+     `Energy-Efficient Ethernet`, `Green Ethernet` and `Power Saving Mode`
+     (these NIC power features silently break WoL on Realtek/Intel adapters)
    - Configures WinRM / PSRemoting and Windows Firewall rules for remote browser launch and Sleep.
+5. At the end it prints `powercfg -devicequery wake_armed`. **The Ethernet adapter must
+   appear in that list**, otherwise WoL is still blocked by BIOS/UEFI.
+
+### Option A2: WoL-only script (no WinRM, safe to run anywhere)
+`scripts/arm_wol_target.ps1` only touches the power/NIC settings:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File arm_wol_target.ps1
+```
+
+Run it **as Administrator on the PC that refuses to wake**, then shut that PC down and
+send Wake-on-LAN from NetPulse. The script ends with a report that tells you whether the
+Ethernet adapter is armed or whether the cause is in BIOS (ErP / Deep Sleep).
 
 ### Option B: Manual Network Adapter Check (If a PC Still Won't Wake)
 1. Open **Device Manager** (`Win + X` → `Device Manager`, or run `devmgmt.msc`).

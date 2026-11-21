@@ -1,8 +1,11 @@
 import asyncio
+import ctypes
 import ipaddress
 import re
 import socket
+import struct
 import subprocess
+import time
 from typing import Any, Dict, List, Set, Tuple
 from config import (
     COMMON_ADMIN_PORTS,
@@ -221,16 +224,132 @@ async def audit_host_ports(ip: str) -> Dict[int, Tuple[str, bool]]:
     }
 
 
-def send_wake_on_lan(mac_address: str, broadcast_ip: str = "255.255.255.255", port: int = 9) -> bool:
-    """Sends a Wake-on-LAN Magic Packet to wake a sleeping computer."""
-    clean_mac = re.sub(r"[^0-9A-Fa-f]", "", mac_address)
+class _MIB_IPADDRROW(ctypes.Structure):
+    """Win32 MIB_IPADDRROW returned by GetIpAddrTable (iphlpapi.dll)."""
+
+    _fields_ = [
+        ("dwAddr", ctypes.c_uint32),
+        ("dwIndex", ctypes.c_uint32),
+        ("dwMask", ctypes.c_uint32),
+        ("dwBCastAddr", ctypes.c_uint32),
+        ("dwReasmSize", ctypes.c_uint32),
+        ("unused1", ctypes.c_ushort),
+        ("wType", ctypes.c_ushort),
+    ]
+
+
+_LOCAL_SUBNET_CACHE: Dict[str, Any] = {"ts": 0.0, "rows": []}
+_LOCAL_SUBNET_TTL = 60.0
+
+
+def _ipv4_from_dword(value: int) -> str:
+    # Windows stores the address in network byte order inside a little-endian DWORD.
+    return socket.inet_ntoa(struct.pack("<L", value & 0xFFFFFFFF))
+
+
+def get_local_ipv4_subnets(refresh: bool = False) -> List[Tuple[str, int, str]]:
+    """Returns (local_ip, prefix_len, directed_broadcast) for every usable local IPv4.
+
+    Read from the Windows IP table so the real netmask is used. Hardcoding /24
+    breaks Wake-on-LAN on any LAN wider than a /24 (e.g. a /16 lab network).
+    """
+    now = time.monotonic()
+    if not refresh and _LOCAL_SUBNET_CACHE["rows"] and now - _LOCAL_SUBNET_CACHE["ts"] < _LOCAL_SUBNET_TTL:
+        return list(_LOCAL_SUBNET_CACHE["rows"])
+
+    rows: List[Tuple[str, int, str]] = []
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi.dll")
+        size = ctypes.c_ulong(0)
+        iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
+        if size.value > 0:
+            buf = ctypes.create_string_buffer(size.value)
+            if iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False) == 0:
+                count = min(ctypes.c_uint32.from_buffer(buf).value, 64)
+                offset = 4
+                row_size = ctypes.sizeof(_MIB_IPADDRROW)
+                for index in range(count):
+                    row = _MIB_IPADDRROW.from_buffer(buf, offset + index * row_size)
+                    ip = _ipv4_from_dword(row.dwAddr)
+                    mask = _ipv4_from_dword(row.dwMask)
+                    if ip.startswith(("127.", "0.", "169.254.")) or mask == "0.0.0.0":
+                        continue
+                    try:
+                        net = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+                    except ValueError:
+                        continue
+                    if net.prefixlen >= 31:
+                        continue
+                    rows.append((ip, net.prefixlen, str(net.broadcast_address)))
+    except Exception:
+        rows = []
+
+    if not rows:
+        # Fallback: assume /24 for every local address reported by the resolver.
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if ip.startswith(("127.", "169.254.", "0.")):
+                    continue
+                net = ipaddress.IPv4Network(f"{ip}/24", strict=False)
+                rows.append((ip, 24, str(net.broadcast_address)))
+        except OSError:
+            rows = []
+
+    _LOCAL_SUBNET_CACHE.update({"ts": now, "rows": rows})
+    return list(rows)
+
+
+def get_local_ipv4_broadcasts(refresh: bool = False) -> List[str]:
+    """Every directed broadcast of this host, plus the limited broadcast fallback."""
+    targets: List[str] = ["255.255.255.255"]
+    for _ip, _prefix, broadcast in get_local_ipv4_subnets(refresh=refresh):
+        if broadcast not in targets:
+            targets.append(broadcast)
+    return targets
+
+
+def build_magic_packet(mac_address: str) -> bytes | None:
+    """Returns the 102-byte WoL magic packet for a MAC, or None when it is unusable."""
+    clean_mac = re.sub(r"[^0-9A-Fa-f]", "", str(mac_address or ""))
     if len(clean_mac) != 12:
+        return None
+    try:
+        mac_bytes = bytes.fromhex(clean_mac)
+    except ValueError:
+        return None
+    return b"\xff" * 6 + mac_bytes * 16
+
+
+def send_wake_on_lan(
+    mac_address: str,
+    broadcast_ip: str = "255.255.255.255",
+    port: int = 9,
+    *,
+    repeats: int = 3,
+    source_ip: str | None = None,
+    delay: float = 0.05,
+) -> bool:
+    """Sends a burst of Wake-on-LAN Magic Packets to one broadcast address.
+
+    Returns True when at least one packet left the host. Send failures (firewall,
+    unreachable network, bad broadcast) are swallowed and reported as False so the
+    API can surface a real error instead of a 500.
+    """
+    magic_packet = build_magic_packet(mac_address)
+    if magic_packet is None:
         return False
-    mac_bytes = bytes.fromhex(clean_mac)
-    magic_packet = b"\xff" * 6 + mac_bytes * 16
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.sendto(magic_packet, (broadcast_ip, port))
+    attempts = max(1, min(int(repeats or 1), 10))
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if source_ip:
+                sock.bind((source_ip, 0))
+            for attempt in range(attempts):
+                sock.sendto(magic_packet, (broadcast_ip, int(port)))
+                if attempt + 1 < attempts:
+                    time.sleep(delay)
+    except OSError:
+        return False
     return True
 
 
@@ -238,14 +357,16 @@ def run_live_ping(ip: str, count: int = 3) -> Dict[str, Any]:
     """Runs a live ping test against a host and returns output and round-trip stats."""
     try:
         proc = subprocess.run(
-            ["ping", "-n", str(count), "-w", "500", ip],
+            ["ping", "-n", str(count), "-w", "1500", ip],
             capture_output=True,
-            text=True,
-            timeout=max(5, count * 2),
+            encoding="latin1",
+            errors="ignore",
+            timeout=max(12, count * 3),
             creationflags=_CREATE_NO_WINDOW,
         )
-        output = proc.stdout
-        is_alive = proc.returncode == 0
+        output = proc.stdout or ""
+        has_reply = bool(re.search(r"TTL=\d+", output, re.IGNORECASE))
+        is_alive = has_reply or (proc.returncode == 0 and "unreachable" not in output.lower())
         return {"alive": is_alive, "output": output}
     except Exception as e:
         return {"alive": False, "output": f"Ping error: {e}"}

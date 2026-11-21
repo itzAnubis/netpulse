@@ -18,6 +18,7 @@ DEFAULT_SETTINGS = {
     "ping_count": "4",          # pings per host in the tools/ping drawer
     "prune_days": "30",         # default age for pruning stale offline devices
     "wol_port": "9",            # UDP port for Wake-on-LAN magic packets
+    "wol_ports": "",            # optional comma list; empty = wol_port + 7 + 9
     "notify_new_devices": "off",  # beep/toast when unknown devices appear
     "auto_reconcile": "off",    # reconcile firewall policies when an elevated session starts
     "ui_language": "ar",        # dashboard language: "ar" (default) or "en"
@@ -972,6 +973,18 @@ def set_setting(key: str, value: object) -> None:
 
 
 # ----------------- DEVICE DETAILS / TAGS -----------------
+
+
+def get_device_current_ip(mac: str) -> str:
+    """Latest known IPv4 address for a device ("" when it was never seen with one)."""
+    clean_mac = normalize_mac(mac)
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT ip_address FROM device_ips WHERE mac_address = ? "
+            "ORDER BY last_seen DESC LIMIT 1",
+            (clean_mac,),
+        ).fetchone()
+    return str(row[0]) if row and row[0] else ""
 
 
 def get_device_detail(mac: str) -> Optional[Dict[str, object]]:

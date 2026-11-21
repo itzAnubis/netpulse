@@ -586,25 +586,82 @@ def ping_device(mac: str, req: PingRequest = PingRequest(), user: Dict[str, str]
     count = req.count or db.get_setting_int("ping_count", 4)
     res = scanner.run_live_ping(ip, count=max(1, min(count, 20)))
     parsed = proximity.parse_ping_output(res.get("output", ""))
+    alive = bool(parsed and parsed.get("replies", 0) > 0) or bool(res.get("alive", False))
     norm_mac = normalize_mac(mac)
     if parsed and norm_mac:
         db.save_latency_samples([{"mac_address": norm_mac, "ip_address": ip, **parsed}])
     return {
         "ip": ip,
-        "alive": res.get("alive", False),
+        "alive": alive,
         "output": res.get("output", ""),
         "stats": parsed,
     }
 
 
+def _wol_ports() -> List[int]:
+    """UDP ports used for WoL: the configured port plus 7 and 9 unless overridden."""
+    raw = str(db.get_setting("wol_ports") or "").strip()
+    ports: List[int] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if token.isdigit():
+            value = int(token)
+            if 1 <= value <= 65535 and value not in ports:
+                ports.append(value)
+    if ports:
+        return ports
+    primary = db.get_setting_int("wol_port", 9)
+    for candidate in (primary, 7, 9):
+        if candidate not in ports:
+            ports.append(candidate)
+    return ports
+
+
 @app.post("/api/devices/{mac}/wol")
 def wake_device(mac: str, user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
-    port = db.get_setting_int("wol_port", 9)
-    ok = scanner.send_wake_on_lan(mac, port=port)
-    if not ok:
-        raise HTTPException(status_code=400, detail="Invalid MAC address for Wake-on-LAN")
-    db.log_event("INFO", "wol", f"Sent Wake-on-LAN packet on UDP/{port}", mac_address=normalize_mac(mac), port=port)
-    return {"ok": True, "mac": normalize_mac(mac), "port": port}
+    ports = _wol_ports()
+    current_ip = db.get_device_current_ip(mac)
+    res = remote_actions.send_wol_for_member(
+        mac,
+        current_ip=current_ip,
+        wol_port=ports[0],
+        wol_ports=ports,
+    )
+    if not res["ok"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid MAC address, or no broadcast address could be reached for Wake-on-LAN",
+        )
+    db.log_event(
+        "INFO",
+        "wol",
+        f"Sent Wake-on-LAN burst to {len(res['broadcasts'])} broadcast target(s) on UDP/{', '.join(str(p) for p in res['ports'])}",
+        mac_address=normalize_mac(mac),
+        port=ports[0],
+    )
+    return {
+        "ok": True,
+        "mac": normalize_mac(mac),
+        "port": ports[0],
+        "ports": res["ports"],
+        "broadcasts": res["broadcasts"],
+        "current_ip": current_ip,
+    }
+
+
+@app.get("/api/wol/diagnose")
+def wol_diagnose(user: Dict[str, str] = Depends(auth.require_admin)) -> Dict[str, Any]:
+    """Shows the host network state WoL packets are actually sent from."""
+    subnets = [
+        {"ip": ip, "prefix": prefix, "broadcast": broadcast}
+        for ip, prefix, broadcast in scanner.get_local_ipv4_subnets(refresh=True)
+    ]
+    return {
+        "wol_port": db.get_setting_int("wol_port", 9),
+        "ports": _wol_ports(),
+        "broadcasts": scanner.get_local_ipv4_broadcasts(refresh=True),
+        "subnets": subnets,
+    }
 
 
 @app.post("/api/devices/{mac}/confirm")
@@ -929,12 +986,13 @@ def wake_group_endpoint(
     if not grp:
         raise HTTPException(status_code=404, detail="PC group not found")
     members = _filter_group_members(grp, req.macs)
-    wol_port = db.get_setting_int("wol_port", 9)
-    res = remote_actions.wake_group_members(members, wol_port=wol_port)
+    ports = _wol_ports()
+    wol_port = ports[0]
+    res = remote_actions.wake_group_members(members, wol_port=wol_port, wol_ports=ports)
     db.log_event(
         "INFO",
         "wol",
-        f"Group WoL for '{grp['name']}': sent {res['sent_count']}/{res['total']} packets on UDP/{wol_port}",
+        f"Group WoL for '{grp['name']}': sent {res['sent_count']}/{res['total']} packets on UDP/{', '.join(str(p) for p in ports)}",
         port=wol_port,
     )
     return {"group_id": group_id, "group_name": grp["name"], **res}
@@ -1018,7 +1076,8 @@ async def wake_and_launch_group_endpoint(
         raise HTTPException(status_code=404, detail="PC group not found")
     members = _filter_group_members(grp, req.macs)
     opts = _resolve_group_launch_options(grp, req)
-    wol_port = db.get_setting_int("wol_port", 9)
+    ports = _wol_ports()
+    wol_port = ports[0]
 
     res = await remote_actions.wake_and_launch_group(
         grp,
@@ -1031,6 +1090,7 @@ async def wake_and_launch_group_endpoint(
         boot_delay_sec=opts["boot_delay_sec"],
         wake_timeout_sec=opts["wake_timeout_sec"],
         wol_port=wol_port,
+        wol_ports=ports,
     )
     db.log_event(
         "INFO" if res["failed"] == 0 else "WARNING",

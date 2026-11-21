@@ -127,16 +127,43 @@ async function fetchData(showNotice = false) {
   }
 }
 
-function copyIp(ip) {
+async function copyIp(ip) {
   if (!ip) return
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(ip).catch(() => {})
+  let ok = false
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(ip)
+      ok = true
+    } catch {
+      ok = false
+    }
   }
-  copiedIp.value = ip
-  showToast(lang.value === 'ar' ? `تم نسخ ${ip}` : `Copied ${ip}`, 'success', 1800)
-  setTimeout(() => {
-    if (copiedIp.value === ip) copiedIp.value = null
-  }, 1500)
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = ip
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.top = '-9999px'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.focus()
+      ta.select()
+      ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+    } catch {
+      ok = false
+    }
+  }
+  if (ok) {
+    copiedIp.value = ip
+    showToast(lang.value === 'ar' ? `تم نسخ ${ip}` : `Copied ${ip}`, 'success', 1800)
+    setTimeout(() => {
+      if (copiedIp.value === ip) copiedIp.value = null
+    }, 1500)
+  } else {
+    showToast(lang.value === 'ar' ? `تعذر النسخ التلقائي لـ ${ip}` : `Could not copy ${ip}`, 'warning', 2500)
+  }
 }
 
 async function pingDevice(device) {
@@ -169,10 +196,16 @@ async function pingDevice(device) {
 async function sendWol(device) {
   try {
     const res = await apiPost(`/api/devices/${encodeURIComponent(device.mac_address)}/wol`)
+    const detail = Array.isArray(res.broadcasts) && res.broadcasts.length
+      ? res.broadcasts.join(', ')
+      : '255.255.255.255'
+    const ports = Array.isArray(res.ports) && res.ports.length
+      ? res.ports.join('/')
+      : res.port
     showToast(
       lang.value === 'ar'
-        ? `تم إرسال حزمة Wake-on-LAN إلى ${res.mac} (منفذ ${res.port})`
-        : `Wake-on-LAN sent to ${res.mac} (UDP/${res.port})`,
+        ? `تم إرسال حزمة Wake-on-LAN إلى ${res.mac} (منفذ ${ports}) — ${detail}`
+        : `Wake-on-LAN sent to ${res.mac} (UDP/${ports}) → ${detail}`,
       'success'
     )
   } catch (err) {

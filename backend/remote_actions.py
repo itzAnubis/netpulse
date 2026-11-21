@@ -149,13 +149,28 @@ def _member_display_name(member: Dict[str, Any]) -> str:
 
 
 def _directed_broadcast_ip(ip_str: str) -> Optional[str]:
+    """Directed broadcast for the target IP, using the local interface's real netmask.
+
+    Falls back to /24 only when the target is not on any of this host's subnets.
+    """
     clean = str(ip_str or "").strip()
     if not clean:
         return None
     try:
         ip_obj = ipaddress.IPv4Address(clean)
-        net = ipaddress.IPv4Network(f"{ip_obj}/24", strict=False)
-        return str(net.broadcast_address)
+    except ValueError:
+        return None
+
+    for local_ip, prefix, broadcast in scanner.get_local_ipv4_subnets():
+        try:
+            net = ipaddress.IPv4Network(f"{local_ip}/{prefix}", strict=False)
+        except ValueError:
+            continue
+        if ip_obj in net:
+            return broadcast
+
+    try:
+        return str(ipaddress.IPv4Network(f"{ip_obj}/24", strict=False).broadcast_address)
     except ValueError:
         return None
 
@@ -164,33 +179,57 @@ def send_wol_for_member(
     mac_address: str,
     current_ip: str = "",
     wol_port: int = 9,
+    wol_ports: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
-    """Sends WoL magic packets to 255.255.255.255 and directed /24 subnet broadcast."""
+    """Sends a WoL burst to every broadcast address that can reach the target.
+
+    The limited broadcast (255.255.255.255) is not routed and is dropped by some
+    switches/APs, so every directed broadcast of this host is used as well. This
+    no longer depends on the member having a current IP.
+    """
     norm_mac = normalize_mac(mac_address)
-    ok_global = scanner.send_wake_on_lan(norm_mac, broadcast_ip="255.255.255.255", port=wol_port)
-    broadcasts = ["255.255.255.255"]
+    targets: List[str] = []
+    for broadcast in scanner.get_local_ipv4_broadcasts():
+        if broadcast not in targets:
+            targets.append(broadcast)
+
     subnet_bcast = _directed_broadcast_ip(current_ip)
-    ok_subnet = False
-    if subnet_bcast and subnet_bcast != "255.255.255.255":
+    if subnet_bcast and subnet_bcast not in targets:
+        targets.append(subnet_bcast)
+
+    ports: List[int] = []
+    for candidate in (wol_ports or [wol_port]):
         try:
-            ok_subnet = scanner.send_wake_on_lan(norm_mac, broadcast_ip=subnet_bcast, port=wol_port)
-            if ok_subnet:
-                broadcasts.append(subnet_bcast)
-        except Exception:
-            ok_subnet = False
-    ok = bool(ok_global or ok_subnet)
+            value = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= value <= 65535 and value not in ports:
+            ports.append(value)
+    if not ports:
+        ports = [wol_port]
+
+    sent: List[str] = []
+    for port in ports:
+        for broadcast in targets:
+            if scanner.send_wake_on_lan(norm_mac, broadcast_ip=broadcast, port=port):
+                sent.append(broadcast)
+
+    ok = bool(sent)
     return {
         "mac_address": norm_mac,
         "ip_address": str(current_ip or ""),
         "ok": ok,
         "port": wol_port,
-        "broadcasts": broadcasts if ok else [],
+        "ports": ports,
+        "broadcasts": sent,
+        "attempted": targets,
     }
 
 
 def wake_group_members(
     members: List[Dict[str, Any]],
     wol_port: int = 9,
+    wol_ports: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """Sends Wake-on-LAN magic packets to every member in a group."""
     results: List[Dict[str, Any]] = []
@@ -200,6 +239,7 @@ def wake_group_members(
             m.get("mac_address", ""),
             current_ip=str(m.get("current_ip") or ""),
             wol_port=wol_port,
+            wol_ports=wol_ports,
         )
         res["name"] = _member_display_name(m)
         if res["ok"]:
@@ -210,6 +250,7 @@ def wake_group_members(
         "sent_count": sent_count,
         "total": len(members),
         "port": wol_port,
+        "ports": [int(p) for p in (wol_ports or [wol_port]) if str(p).strip().isdigit()],
         "results": results,
     }
 
@@ -1095,6 +1136,7 @@ async def wake_and_launch_group(
     boot_delay_sec: float = 10.0,
     wake_timeout_sec: float = 120.0,
     wol_port: int = 9,
+    wol_ports: Optional[List[int]] = None,
     poll_interval_sec: float = 2.5,
 ) -> Dict[str, Any]:
     """Per-PC asynchronous Wake + Ping Wait + Shell Boot Delay + Browser Launch."""
@@ -1119,7 +1161,7 @@ async def wake_and_launch_group(
                 "message": "No device or group Windows credentials configured",
             }
 
-        send_wol_for_member(mac, current_ip=ip, wol_port=wol_port)
+        send_wol_for_member(mac, current_ip=ip, wol_port=wol_port, wol_ports=wol_ports)
 
         if not ip:
             return {
@@ -1144,7 +1186,7 @@ async def wake_and_launch_group(
             if now - started >= wake_timeout_sec:
                 break
             if now - last_wol_at >= 15.0:
-                send_wol_for_member(mac, current_ip=ip, wol_port=wol_port)
+                send_wol_for_member(mac, current_ip=ip, wol_port=wol_port, wol_ports=wol_ports)
                 last_wol_at = now
             await asyncio.sleep(poll_interval_sec)
 
@@ -1273,7 +1315,14 @@ def generate_target_setup_bat() -> str:
         '    powercfg -deviceenablewake "%%A" >nul 2>&1',
         ")",
         'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-WmiObject MSPower_DeviceWakeEnable -Namespace root\\wmi -ErrorAction SilentlyContinue | ForEach-Object { $_.Enable = $true; $_.Put() | Out-Null }"',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference=\'SilentlyContinue\'; Get-NetAdapter -Physical | Where-Object { $_.Status -ne \'Disabled\' } | ForEach-Object { $n=$_.Name; foreach ($p in \'Wake on Magic Packet\',\'Shutdown Wake-On-Lan\',\'Wake on pattern match\') { Set-NetAdapterAdvancedProperty -Name $n -DisplayName $p -DisplayValue \'Enabled\' }; foreach ($p in \'Energy-Efficient Ethernet\',\'Green Ethernet\',\'Power Saving Mode\',\'Ultra Low Power Mode\',\'Advanced EEE\') { Set-NetAdapterAdvancedProperty -Name $n -DisplayName $p -DisplayValue \'Disabled\' }; Set-NetAdapterPowerManagement -Name $n -WakeOnMagicPacket Enabled -WakeOnPattern Disabled }"',
         "",
+        "echo.",
+        "echo Verifying what is actually allowed to wake this PC...",
+        "powercfg -devicequery wake_armed",
+        "echo.",
+        "echo If the Ethernet adapter is NOT listed above, Wake-on-LAN is still disabled",
+        "echo in BIOS/UEFI (see: Wake on LAN / PME / Resume by PCI-E).",
         "echo.",
         "echo Verifying WinRM HTTP listener (port 5985)...",
         'netstat -an | findstr ":5985" >nul 2>&1 && (echo [OK] WinRM is listening on TCP 5985.) || (echo [WARN] Port 5985 is not listening yet. Check WinRM service.)',
