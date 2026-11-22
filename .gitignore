@@ -30,3 +30,5 @@ env/
 *.key
 *.pfx
 stitch_visual_ip_network_scanner.zip
+
+.agents
