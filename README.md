@@ -1,5 +1,9 @@
 # NetPulse IP
 
+[![CI](https://github.com/itzAnubis/netpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/itzAnubis/netpulse/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
+
 **Offline-first LAN inventory and security console for Windows.**
 
 NetPulse IP is a single-process dashboard (FastAPI + SQLite) with a Vue 3 front end that discovers
