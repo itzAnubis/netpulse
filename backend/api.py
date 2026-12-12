@@ -89,9 +89,10 @@ def _df_records(df) -> List[Dict[str, Any]]:
 
 
 def _get_configured_cidrs() -> List[str]:
-    raw = db.get_setting("default_cidrs", ",".join(config.DEFAULT_CIDRS))
+    """Admin-configured scan targets, falling back to this host's own LAN."""
+    raw = db.get_setting("default_cidrs", "")
     tokens = [t.strip() for t in str(raw or "").split(",") if t.strip()]
-    return tokens or list(config.DEFAULT_CIDRS)
+    return tokens or scanner.default_scan_cidrs()
 
 
 class ScanRequest(BaseModel):
@@ -267,13 +268,19 @@ class DeviceLaunchRequest(BaseModel):
     group_id: Optional[int] = None
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
+def _set_session_cookie(response: Response, token: str, request: Optional[Request] = None) -> None:
+    scheme = ""
+    if request is not None:
+        scheme = request.url.scheme or ""
+        forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if forwarded:
+            scheme = forwarded
     response.set_cookie(
         key=auth.SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="strict",
-        secure=False,
+        secure=(scheme == "https"),
         max_age=config.AUTH_SESSION_MAX_HOURS * 3600,
         path="/",
     )
@@ -293,7 +300,7 @@ def setup_initial_admin(req: SetupAdminRequest, request: Request, response: Resp
         raise HTTPException(status_code=400, detail=res)
     client_ip = request.client.host if request.client else ""
     token = auth.create_session(res, "admin", ip_address=client_ip)
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     db.log_event("INFO", "auth", f"Initial admin user '{res}' created", ip_address=client_ip)
     return {"username": res, "role": "admin"}
 
@@ -308,7 +315,7 @@ def login(req: LoginRequest, request: Request, response: Response) -> Dict[str, 
         db.log_event("WARNING", "auth", f"Failed login for '{req.username.strip().lower()}': {err}", ip_address=client_ip)
         raise HTTPException(status_code=401, detail=err)
     token = auth.create_session(user["username"], user["role"], ip_address=client_ip)
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     db.log_event("INFO", "auth", f"User '{user['username']}' signed in", ip_address=client_ip)
     return user
 

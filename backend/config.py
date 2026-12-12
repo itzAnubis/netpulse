@@ -1,12 +1,17 @@
+import os
 from pathlib import Path
 
 # Base Paths
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_FILE = BASE_DIR / "devices_cache.db"
+# NETPULSE_DB lets a portable launcher or a demo run point at another SQLite
+# file without touching the real inventory (see scripts/seed_demo_data.py).
+DB_FILE = Path(os.environ.get("NETPULSE_DB") or (BASE_DIR / "devices_cache.db")).resolve()
 OUI_FILE = BASE_DIR / "data" / "oui.csv.gz"
 
 # Scanner Settings
-DEFAULT_CIDRS = ["1.55.2.0/24", "192.168.1.0/24"]
+# Empty on purpose: a fresh install autodetects the machine's own LAN(s)
+# (scanner.default_scan_cidrs) and never defaults to public address space.
+DEFAULT_CIDRS: list[str] = []
 PING_TIMEOUT_MS = 150
 PING_CONCURRENCY_LIMIT = 60
 NBTSTAT_TIMEOUT_SEC = 1.0

@@ -308,6 +308,28 @@ def get_local_ipv4_broadcasts(refresh: bool = False) -> List[str]:
     return targets
 
 
+def default_scan_cidrs() -> List[str]:
+    """Best-effort scan targets for a fresh install: this host's own LAN(s).
+
+    A distributed tool must never default to public address space; the first
+    scan has to stay on the network the machine is actually attached to.
+    Oversized LANs are narrowed to a /24 around the local address because the
+    scanner refuses networks larger than 4096 addresses.
+    """
+    cidrs: List[str] = []
+    for ip, prefix, _broadcast in get_local_ipv4_subnets():
+        try:
+            net = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+        except ValueError:
+            continue
+        if net.num_addresses > 4096:
+            net = ipaddress.IPv4Network(f"{ip}/24", strict=False)
+        text = str(net)
+        if text not in cidrs:
+            cidrs.append(text)
+    return cidrs or ["192.168.1.0/24"]
+
+
 def build_magic_packet(mac_address: str) -> bytes | None:
     """Returns the 102-byte WoL magic packet for a MAC, or None when it is unusable."""
     clean_mac = re.sub(r"[^0-9A-Fa-f]", "", str(mac_address or ""))

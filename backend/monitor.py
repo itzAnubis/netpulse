@@ -57,8 +57,8 @@ def _run_inventory_scan() -> None:
         return
     t0 = time.monotonic()
     try:
-        raw = db.get_setting("default_cidrs", ",".join(config.DEFAULT_CIDRS))
-        tokens = [t.strip() for t in str(raw or "").split(",") if t.strip()] or list(config.DEFAULT_CIDRS)
+        raw = db.get_setting("default_cidrs", "")
+        tokens = [t.strip() for t in str(raw or "").split(",") if t.strip()] or scanner.default_scan_cidrs()
         valid_nets, _ = scanner.parse_and_validate_subnets(tokens)
         if not valid_nets:
             _record_heartbeat("inventory_scan", (time.monotonic() - t0) * 1000, "skipped", "No valid CIDRs")
