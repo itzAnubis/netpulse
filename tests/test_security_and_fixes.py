@@ -167,7 +167,10 @@ def test_historical_device_ips_do_not_cause_false_conflicts_or_false_offline(cli
     assert idx["by_mac"]["aa-00-00-00-00-01"]["status"] == "Online"
 
 
-def test_device_index_includes_tags_and_ber_len():
+def test_device_index_includes_tags_and_ber_len(client):
+    # The client fixture points db.DB_FILE at a temp database; without it this
+    # test wrote straight into the operator's real inventory (and failed on CI,
+    # where no database exists yet).
     db.upsert_devices(
         [{"mac_address": "aa-11-22-33-44-55", "ip_address": "10.0.0.5", "hostname": "srv1", "vendor": "Dell"}],
         {"10.0.0.5"},
