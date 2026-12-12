@@ -583,7 +583,7 @@ def test_launch_browser_on_host_requires_ok_and_uses_encoded_command(monkeypatch
     monkeypatch.setattr(_asyncio, "create_subprocess_exec", make_exec(0, b"", b""))
     res_empty = _asyncio.run(
         remote_actions.launch_browser_on_host(
-            "192.168.1.93", "ahmed-admin", "secret", browser="chrome", url="http://192.168.1.93:3000"
+            "192.168.1.50", "lab-admin", "secret", browser="chrome", url="http://192.168.1.50:3000"
         )
     )
     assert res_empty["ok"] is False
@@ -595,11 +595,11 @@ def test_launch_browser_on_host_requires_ok_and_uses_encoded_command(monkeypatch
     monkeypatch.setattr(
         _asyncio,
         "create_subprocess_exec",
-        make_exec(1, b"ERR:WinRM port 5985 is closed on 192.168.1.93\r\n", b""),
+        make_exec(1, b"ERR:WinRM port 5985 is closed on 192.168.1.50\r\n", b""),
     )
     res_err = _asyncio.run(
         remote_actions.launch_browser_on_host(
-            "192.168.1.93", "ahmed-admin", "secret", browser="chrome", url="http://192.168.1.93:3000"
+            "192.168.1.50", "lab-admin", "secret", browser="chrome", url="http://192.168.1.50:3000"
         )
     )
     assert res_err["ok"] is False
@@ -609,11 +609,11 @@ def test_launch_browser_on_host_requires_ok_and_uses_encoded_command(monkeypatch
     monkeypatch.setattr(
         _asyncio,
         "create_subprocess_exec",
-        make_exec(0, b"OK:taskcom:Usef-PC\\ahmed\r\n", b""),
+        make_exec(0, b"OK:taskcom:LAB-PC-01\\netpulse\r\n", b""),
     )
     res_ok = _asyncio.run(
         remote_actions.launch_browser_on_host(
-            "192.168.1.93", "ahmed-admin", "secret", browser="chrome", url="http://192.168.1.93:3000"
+            "192.168.1.50", "lab-admin", "secret", browser="chrome", url="http://192.168.1.50:3000"
         )
     )
     assert res_ok["ok"] is True
