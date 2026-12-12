@@ -3,6 +3,7 @@ import { ref, onMounted, inject, watch } from 'vue'
 import { apiGet } from '../api/client'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
+import InlineError from '../components/InlineError.vue'
 
 const { t, lang } = useI18n()
 const { showToast } = useToast()
@@ -17,8 +18,10 @@ const matrix = ref([])
 const healthScore = ref(100)
 const summary = ref({})
 const inspectedCell = ref(null)
+const loadError = ref('')
 
 async function fetchHealth(subnet = '', notify = false) {
+  loadError.value = ''
   try {
     const query = subnet ? `?subnet=${encodeURIComponent(subnet)}` : ''
     const data = await apiGet(`/api/health${query}`)
@@ -39,8 +42,15 @@ async function fetchHealth(subnet = '', notify = false) {
       )
     }
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
   }
+}
+
+function cellLabel(cell) {
+  const state = cell.conflict ? 'conflict' : cell.state
+  const host = cell.hostname || cell.role || 'unknown host'
+  const ping = cell.ping ? `, ${cell.ping}` : ''
+  return `${cell.ip}, ${host}, ${state}${ping}`
 }
 
 function cellColor(cell) {
@@ -87,6 +97,7 @@ watch(
           :value="targetSubnet"
           @change="fetchHealth($event.target.value, true)"
           dir="ltr"
+          :aria-label="lang === 'ar' ? 'الشبكة الفرعية' : 'Subnet'"
           class="bg-surface-container-lowest px-space-md py-space-sm rounded-xl shadow-sm font-data-mono text-data-mono text-on-surface"
         >
           <option v-for="s in subnets" :key="s.subnet" :value="s.subnet">
@@ -97,12 +108,15 @@ watch(
         <button
           type="button"
           @click="fetchHealth(targetSubnet, true)"
+          :aria-label="lang === 'ar' ? 'تحديث صحة الشبكة' : 'Refresh subnet health'"
           class="w-10 h-10 rounded-xl bg-surface-container-lowest text-primary flex items-center justify-center hover:bg-surface-container-high shadow-sm transition-colors cursor-pointer"
         >
-          <span class="material-symbols-outlined text-[20px]">cached</span>
+          <span class="material-symbols-outlined text-[20px]" aria-hidden="true">cached</span>
         </button>
       </div>
     </div>
+
+    <InlineError v-if="loadError" :message="loadError" @retry="fetchHealth(targetSubnet)" />
 
     <!-- Active IP Conflicts Banner -->
     <div
@@ -195,7 +209,7 @@ watch(
                 </h2>
               </div>
               <p class="font-body-sm text-body-sm text-on-surface-variant">
-                {{ t('Hover over any IP cell to inspect its real database state.') }}
+                {{ t('Select any IP cell to inspect its real database state.') }}
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-space-md bg-surface-container-low px-space-md py-space-xs rounded-lg">
@@ -222,14 +236,19 @@ watch(
             class="grid grid-cols-[repeat(auto-fill,minmax(20px,1fr))] gap-1.5 p-space-sm bg-surface-container-low rounded-xl"
             dir="ltr"
           >
-            <div
+            <button
               v-for="cell in matrix"
               :key="cell.ip"
-              class="w-full aspect-square rounded-sm transition-transform duration-150 cursor-pointer hover:scale-125 hover:z-20"
+              type="button"
+              class="w-full aspect-square rounded-sm transition-transform duration-150 cursor-pointer hover:scale-125 hover:z-20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary focus-visible:z-30"
               :class="cellColor(cell)"
               :title="`${cell.ip} · ${cell.hostname} (${cell.ping})`"
+              :aria-label="cellLabel(cell)"
+              :aria-pressed="inspectedCell?.ip === cell.ip"
               @mouseenter="inspectedCell = cell"
-            ></div>
+              @focus="inspectedCell = cell"
+              @click="inspectedCell = cell"
+            ></button>
           </div>
 
           <div
@@ -286,6 +305,9 @@ watch(
           </div>
 
           <div class="flex flex-col gap-space-sm max-h-[520px] overflow-y-auto">
+            <div v-if="!events.length" class="p-space-md text-center font-body-sm text-body-sm text-on-surface-variant">
+              {{ lang === 'ar' ? 'لا توجد أحداث مسجلة بعد' : 'No audit events yet.' }}
+            </div>
             <div
               v-for="(ev, idx) in events"
               :key="ev.id || idx"

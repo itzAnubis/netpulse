@@ -11,6 +11,11 @@ const initialLang = (() => {
 })()
 const currentLang = ref(initialLang)
 
+// Apply the saved language's direction at startup, not only after a toggle.
+if (typeof document !== 'undefined') {
+  applyDocumentDirection(initialLang)
+}
+
 const AR = {
   // Navigation & Shell
   'NetPulse IP': 'NetPulse IP',
@@ -121,7 +126,10 @@ const AR = {
   'New Devices (24h)': 'أجهزة جديدة (24س)',
   'Subnet Health Score': 'مؤشر صحة الشبكة',
   'IP Allocation Matrix': 'مصفوفة توزيع عناوين IP',
-  'Hover over any IP cell to inspect its real database state.': 'مرّر المؤشر على أي مربع لمعاينة حالة العنوان من قاعدة البيانات.',
+  'Select any IP cell to inspect its real database state.': 'اختر أي مربع لمعاينة حالة العنوان من قاعدة البيانات.',
+  'Cluster #': 'المجموعة #',
+  'TARGET:': 'الهدف:',
+  'Avg RTT:': 'متوسط التأخير:',
   'Conflict': 'تعارض',
   'Free': 'متاح',
   'Audit Event Feed': 'سجل الأحداث والتدقيق',

@@ -2,10 +2,9 @@
 import { ref, computed, onMounted } from 'vue'
 import { apiGet } from '../api/client'
 import { useI18n } from '../composables/useI18n'
-import { useToast } from '../composables/useToast'
+import InlineError from '../components/InlineError.vue'
 
 const { lang } = useI18n()
-const { showToast } = useToast()
 
 const data = ref({
   timeline: [],
@@ -16,11 +15,14 @@ const data = ref({
   confirmed_devices: 0,
 })
 
+const loadError = ref('')
+
 async function loadAnalytics() {
+  loadError.value = ''
   try {
     data.value = await apiGet('/api/analytics')
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
   }
 }
 
@@ -52,13 +54,15 @@ onMounted(loadAnalytics)
 <template>
   <div class="py-6 space-y-6">
     <div class="flex items-center justify-between">
-      <h2 class="text-xl font-bold text-on-surface">
+      <h1 class="text-xl font-bold text-on-surface">
         {{ lang === 'ar' ? 'تحليلات الاستقرار وتغير العناوين' : 'Uptime & Churn Analytics' }}
-      </h2>
-      <button @click="loadAnalytics" class="px-3 py-2 rounded-lg bg-surface-container border border-outline-variant/30 text-xs">
+      </h1>
+      <button type="button" @click="loadAnalytics" class="px-3 py-2 rounded-lg bg-surface-container border border-outline-variant/30 text-xs">
         {{ lang === 'ar' ? 'تحديث' : 'Refresh' }}
       </button>
     </div>
+
+    <InlineError v-if="loadError" :message="loadError" @retry="loadAnalytics" />
 
     <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
       <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
@@ -79,9 +83,9 @@ onMounted(loadAnalytics)
     <!-- Fleet Heartbeat SVG Timeline -->
     <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
       <div class="flex items-center justify-between mb-3">
-        <h3 class="text-sm font-semibold">
+        <h2 class="text-sm font-semibold">
           {{ lang === 'ar' ? 'الخط الزمني للأجهزة المتصلة' : 'Fleet Online Heartbeat Timeline' }}
-        </h3>
+        </h2>
         <span v-if="hoveredPoint" class="text-xs font-mono text-primary font-semibold">
           {{ hoveredPoint.ts || hoveredPoint.day }} — {{ hoveredPoint.online }} online / {{ hoveredPoint.offline }} offline
         </span>
@@ -90,7 +94,12 @@ onMounted(loadAnalytics)
         {{ lang === 'ar' ? 'لا توجد لقطات كافية بعد' : 'Not enough scan snapshots yet.' }}
       </div>
       <div v-else>
-        <svg viewBox="0 0 600 160" class="w-full h-44 overflow-visible">
+        <svg
+          viewBox="0 0 600 160"
+          class="w-full h-44 overflow-visible"
+          role="img"
+          :aria-label="`Fleet online heartbeat timeline: ${chartNodes.length} snapshots, latest ${chartNodes[chartNodes.length - 1]?.online ?? 0} online and ${chartNodes[chartNodes.length - 1]?.offline ?? 0} offline.`"
+        >
           <line x1="20" y1="20" x2="580" y2="20" stroke="currentColor" class="text-outline-variant/25" stroke-dasharray="3 3" />
           <line x1="20" y1="77" x2="580" y2="77" stroke="currentColor" class="text-outline-variant/25" stroke-dasharray="3 3" />
           <line x1="20" y1="135" x2="580" y2="135" stroke="currentColor" class="text-outline-variant/40" />
@@ -112,7 +121,20 @@ onMounted(loadAnalytics)
             @mouseleave="hoveredPoint = null"
           />
         </svg>
-        <div class="flex justify-between text-[10px] font-mono text-on-surface-variant px-2 mt-1">
+        <table class="sr-only">
+          <caption>Fleet online heartbeat timeline data</caption>
+          <thead>
+            <tr><th scope="col">Time</th><th scope="col">Online</th><th scope="col">Offline</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(pt, idx) in chartNodes" :key="idx">
+              <td>{{ pt.ts || pt.day || idx + 1 }}</td>
+              <td>{{ pt.online ?? 0 }}</td>
+              <td>{{ pt.offline ?? 0 }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="flex justify-between text-xs font-mono text-on-surface-variant px-2 mt-1">
           <span>{{ chartNodes[0]?.ts || chartNodes[0]?.day || '' }}</span>
           <span>{{ chartNodes[chartNodes.length - 1]?.ts || chartNodes[chartNodes.length - 1]?.day || '' }}</span>
         </div>
@@ -121,9 +143,9 @@ onMounted(loadAnalytics)
 
     <!-- Daily New Devices Bar Chart -->
     <div v-if="data.daily_new && data.daily_new.length" class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
-      <h3 class="text-sm font-semibold mb-3">
+      <h2 class="text-sm font-semibold mb-3">
         {{ lang === 'ar' ? 'الأجهزة الجديدة يومياً' : 'Daily New Devices Discovered' }}
-      </h3>
+      </h2>
       <div class="flex items-end gap-2 h-28 pt-2">
         <div
           v-for="d in data.daily_new"
@@ -131,19 +153,31 @@ onMounted(loadAnalytics)
           class="flex-1 flex flex-col items-center gap-1 min-w-0"
           :title="`${d.day}: ${d.count}`"
         >
-          <span class="text-[10px] font-mono text-on-surface-variant">{{ d.count }}</span>
+          <span class="text-xs font-mono text-on-surface-variant">{{ d.count }}</span>
           <div
-            class="w-full max-w-[28px] rounded-t bg-primary/80 transition-all"
+            class="w-full max-w-[28px] rounded-t bg-primary/80 transition-[height]"
             :style="{ height: `${Math.max(8, Math.round((d.count / maxDailyNew) * 76))}px` }"
           ></div>
-          <span class="text-[10px] font-mono text-on-surface-variant truncate w-full text-center">{{ String(d.day || '').slice(5) }}</span>
+          <span class="text-xs font-mono text-on-surface-variant truncate w-full text-center">{{ String(d.day || '').slice(5) }}</span>
         </div>
       </div>
+      <table class="sr-only">
+        <caption>Daily new devices discovered</caption>
+        <thead>
+          <tr><th scope="col">Day</th><th scope="col">New devices</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="d in data.daily_new" :key="d.day">
+            <td>{{ d.day }}</td>
+            <td>{{ d.count }}</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
-        <h3 class="text-sm font-semibold mb-3">{{ lang === 'ar' ? 'تغير عناوين IP لكل MAC' : 'IP Churn per MAC' }}</h3>
+        <h2 class="text-sm font-semibold mb-3">{{ lang === 'ar' ? 'تغير عناوين IP لكل MAC' : 'IP Churn per MAC' }}</h2>
         <div v-if="data.ip_churn.length === 0" class="text-xs text-on-surface-variant">{{ lang === 'ar' ? 'لا يوجد' : 'None' }}</div>
         <table v-else class="w-full text-xs">
           <thead class="text-on-surface-variant">
@@ -167,7 +201,7 @@ onMounted(loadAnalytics)
       </div>
 
       <div class="p-4 rounded-xl bg-surface-container-low border border-outline-variant/20">
-        <h3 class="text-sm font-semibold mb-3">{{ lang === 'ar' ? 'كاشف التذبذب (≥3 انقطاعات/يوم)' : 'Flapping Detector (≥3 drops/day)' }}</h3>
+        <h2 class="text-sm font-semibold mb-3">{{ lang === 'ar' ? 'كاشف التذبذب (≥3 انقطاعات/يوم)' : 'Flapping Detector (≥3 drops/day)' }}</h2>
         <div v-if="data.flapping.length === 0" class="text-xs text-on-surface-variant">{{ lang === 'ar' ? 'لا توجد أجهزة متذبذبة' : 'No flapping devices' }}</div>
         <table v-else class="w-full text-xs">
           <thead class="text-on-surface-variant">

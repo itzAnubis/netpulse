@@ -5,6 +5,7 @@ import { apiGet, apiPost } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
+import InlineError from '../components/InlineError.vue'
 
 const route = useRoute()
 const { isAdmin } = useAuth()
@@ -13,6 +14,7 @@ const { showToast } = useToast()
 const refreshTick = inject('refreshTick')
 
 const devices = ref([])
+const loadError = ref('')
 const selectedIp = ref('')
 const customIp = ref('')
 const selectedProfile = ref('admin')
@@ -49,6 +51,7 @@ const filteredPorts = computed(() => {
 const openCount = computed(() => portResults.value.filter((p) => p.state === 'OPEN').length)
 
 async function loadInitial() {
+  loadError.value = ''
   try {
     const [devRes, sessRes] = await Promise.all([
       apiGet('/api/devices'),
@@ -61,7 +64,7 @@ async function loadInitial() {
     }
     localServices.value = sessRes.listeners || []
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
   }
 }
 
@@ -128,14 +131,16 @@ watch(() => refreshTick?.value, loadInitial)
         type="button"
         @click="runProbe"
         :disabled="isProbing || !targetIp"
-        class="flex items-center gap-space-xs bg-primary text-on-primary hover:bg-secondary disabled:opacity-60 px-space-lg py-space-sm rounded-lg font-label-md text-label-md shadow-sm transition-all cursor-pointer"
+        class="flex items-center gap-space-xs bg-primary text-on-primary hover:bg-secondary disabled:opacity-60 px-space-lg py-space-sm rounded-lg font-label-md text-label-md shadow-sm transition-colors cursor-pointer"
       >
-        <span class="material-symbols-outlined text-[18px]" :class="{ 'animate-spin': isProbing }">
+        <span class="material-symbols-outlined text-[18px]" :class="{ 'animate-spin': isProbing }" aria-hidden="true">
           {{ isProbing ? 'refresh' : 'security_update_good' }}
         </span>
         <span>{{ isProbing ? t('Probing Sockets...') : t('Initiate Port Probe') }}</span>
       </button>
     </div>
+
+    <InlineError v-if="loadError" :message="loadError" @retry="loadInitial" />
 
     <div class="grid grid-cols-12 gap-gutter mb-gutter">
       <div class="col-span-12 lg:col-span-5 bg-surface-container-lowest rounded-xl p-space-lg shadow-sm flex flex-col justify-between">
@@ -149,10 +154,11 @@ watch(() => refreshTick?.value, loadInitial)
 
           <div class="space-y-space-sm mb-space-md">
             <div>
-              <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+              <label for="port-scan-host" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
                 {{ t('Select Discovered Host') }}
               </label>
               <select
+                id="port-scan-host"
                 v-model="selectedIp"
                 @change="customIp = ''"
                 dir="ltr"
@@ -166,10 +172,11 @@ watch(() => refreshTick?.value, loadInitial)
             </div>
 
             <div>
-              <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+              <label for="port-scan-custom-ip" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
                 {{ t('Or Enter Custom IP') }}
               </label>
               <input
+                id="port-scan-custom-ip"
                 v-model="customIp"
                 type="text"
                 dir="ltr"
@@ -193,6 +200,7 @@ watch(() => refreshTick?.value, loadInitial)
               type="button"
               @click="selectedProfile = prof.key"
               class="px-space-md py-space-xs rounded-lg font-label-md text-label-md transition-colors cursor-pointer"
+              :aria-pressed="selectedProfile === prof.key"
               :class="
                 selectedProfile === prof.key
                   ? 'bg-primary text-on-primary shadow-sm'
@@ -206,7 +214,7 @@ watch(() => refreshTick?.value, loadInitial)
 
         <div class="flex items-center justify-between pt-space-sm border-t border-outline-variant/20" dir="ltr">
           <span class="font-data-mono-sm text-data-mono-sm text-on-surface-variant">
-            TARGET: {{ targetIp || '--' }}
+            {{ t('TARGET:') }} {{ targetIp || '--' }}
           </span>
           <span class="font-label-sm text-label-sm text-on-primary-fixed-variant bg-primary-fixed px-space-sm py-0.5 rounded">
             {{ portResults.length ? `${openCount} Open / ${portResults.length} Probed` : 'Ready' }}
@@ -225,6 +233,7 @@ watch(() => refreshTick?.value, loadInitial)
             v-model="portFilter"
             type="text"
             placeholder="Filter..."
+            :aria-label="lang === 'ar' ? 'تصفية المنافذ' : 'Filter ports'"
             class="bg-surface-container-low text-on-surface placeholder:text-outline text-body-sm px-space-md py-space-xs rounded-lg focus:outline-none w-48"
           />
         </div>
@@ -240,7 +249,7 @@ watch(() => refreshTick?.value, loadInitial)
           <span v-if="portBaseline.newly_open.length" class="text-error font-semibold">
             {{ lang === 'ar' ? 'مفتوحة حديثاً:' : 'Newly Open:' }} {{ portBaseline.newly_open.join(', ') }}
           </span>
-          <span v-if="portBaseline.now_closed.length" class="text-amber-400">
+          <span v-if="portBaseline.now_closed.length" class="text-amber-800">
             {{ lang === 'ar' ? 'مغلقة الآن:' : 'Now Closed:' }} {{ portBaseline.now_closed.join(', ') }}
           </span>
         </div>
@@ -249,12 +258,17 @@ watch(() => refreshTick?.value, loadInitial)
           <table class="w-full text-start border-collapse" dir="ltr">
             <thead>
               <tr class="bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm uppercase">
-                <th class="py-space-sm px-space-md rounded-s-lg">{{ t('Port / Proto') }}</th>
-                <th class="py-space-sm px-space-md">{{ t('State') }}</th>
-                <th class="py-space-sm px-space-md rounded-e-lg">{{ t('Service') }}</th>
+                <th scope="col" class="py-space-sm px-space-md rounded-s-lg">{{ t('Port / Proto') }}</th>
+                <th scope="col" class="py-space-sm px-space-md">{{ t('State') }}</th>
+                <th scope="col" class="py-space-sm px-space-md rounded-e-lg">{{ t('Service') }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-surface-container-low">
+              <tr v-if="!portResults.length">
+                <td colspan="3" class="py-space-lg px-space-md text-center text-on-surface-variant font-body-md">
+                  {{ lang === 'ar' ? 'لم يتم فحص أي منفذ بعد. اختر جهازاً وشغّل الفحص.' : 'No ports probed yet. Pick a host and start a probe.' }}
+                </td>
+              </tr>
               <tr v-for="row in filteredPorts" :key="row.port" class="hover:bg-surface-container-low/60">
                 <td class="py-space-sm px-space-md font-data-mono text-data-mono font-bold text-on-surface">
                   {{ row.port }} / {{ row.proto }}

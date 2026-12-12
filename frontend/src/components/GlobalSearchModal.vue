@@ -1,8 +1,9 @@
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiGet } from '../api/client'
 import { useI18n } from '../composables/useI18n'
+import BaseDialog from './BaseDialog.vue'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -28,8 +29,6 @@ watch(
       } catch {
         devices.value = []
       }
-      await nextTick()
-      inputRef.value?.focus()
     }
   }
 )
@@ -84,32 +83,40 @@ function pick(dev) {
 </script>
 
 <template>
-  <div
+  <BaseDialog
     v-if="open"
-    role="dialog"
-    aria-modal="true"
-    class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-24 p-4"
-    @click.self="emit('close')"
-    @keydown="onKeyDown"
+    size="md"
+    :title="lang === 'ar' ? 'بحث في الأجهزة' : 'Search devices'"
+    @close="emit('close')"
   >
-    <div class="w-full max-w-xl bg-surface-container-low border border-outline-variant/30 rounded-xl shadow-2xl overflow-hidden">
+    <div class="bg-surface-container-low border border-outline-variant/30 rounded-xl overflow-hidden" @keydown="onKeyDown">
       <div class="flex items-center gap-2 px-4 py-3 border-b border-outline-variant/20">
-        <span class="material-symbols-outlined text-on-surface-variant text-lg">search</span>
+        <span class="material-symbols-outlined text-on-surface-variant text-lg" aria-hidden="true">search</span>
         <input
           ref="inputRef"
           v-model="query"
+          autofocus
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls="global-search-results"
+          :aria-activedescendant="filtered[activeIndex] ? `search-option-${activeIndex}` : undefined"
+          :aria-label="lang === 'ar' ? 'بحث في الأجهزة' : 'Search devices'"
           :placeholder="lang === 'ar' ? 'بحث بالاسم، IP، MAC، الشركة، أو الوسم...' : 'Search name, IP, MAC, vendor, tag...'"
           class="w-full bg-transparent text-sm text-on-surface focus:outline-none"
         />
-        <kbd class="text-[10px] px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-on-surface-variant">ESC</kbd>
+        <kbd class="text-xs px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-on-surface-variant">ESC</kbd>
       </div>
-      <div class="max-h-80 overflow-y-auto divide-y divide-outline-variant/10">
+      <div id="global-search-results" role="listbox" :aria-label="lang === 'ar' ? 'نتائج البحث' : 'Search results'" class="max-h-80 overflow-y-auto divide-y divide-outline-variant/10">
         <div v-if="filtered.length === 0" class="p-6 text-center text-xs text-on-surface-variant">
           {{ lang === 'ar' ? 'لا توجد نتائج مطابقة' : 'No matching devices' }}
         </div>
-        <button
+        <div
           v-for="(d, idx) in filtered"
+          :id="`search-option-${idx}`"
           :key="d.mac_address"
+          role="option"
+          :aria-selected="idx === activeIndex"
           @click="pick(d)"
           @mouseenter="activeIndex = idx"
           class="w-full px-4 py-2.5 text-start flex items-center justify-between gap-3 cursor-pointer"
@@ -119,18 +126,18 @@ function pick(dev) {
             <div class="text-xs font-semibold text-on-surface">
               {{ d.custom_name || d.presentation_name || d.hostname || d.mac_address }}
             </div>
-            <div class="text-[11px] text-on-surface-variant font-mono">
+            <div class="text-xs text-on-surface-variant font-mono">
               {{ d.ip_address || '-' }} · {{ d.mac_address }} · {{ d.vendor }}
             </div>
           </div>
           <span
-            class="px-2 py-0.5 rounded text-[10px] font-semibold"
+            class="px-2 py-0.5 rounded text-xs font-semibold"
             :class="d.status === 'Online' ? 'bg-emerald-100 text-emerald-800' : 'bg-surface-container-highest text-on-surface-variant'"
           >
             {{ d.status }}
           </span>
-        </button>
+        </div>
       </div>
     </div>
-  </div>
+  </BaseDialog>
 </template>

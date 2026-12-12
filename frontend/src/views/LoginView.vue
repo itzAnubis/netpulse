@@ -8,7 +8,7 @@ import { useI18n } from '../composables/useI18n'
 const route = useRoute()
 const router = useRouter()
 const { authChecked, needsSetup, fetchAuth, setUser } = useAuth()
-const { lang } = useI18n()
+const { lang, toggleLang } = useI18n()
 
 const username = ref('')
 const password = ref('')
@@ -47,11 +47,11 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="min-h-screen flex items-center justify-center bg-background p-6">
-    <div class="w-full max-w-md bg-surface-container-low border border-outline-variant/20 rounded-xl p-8 shadow-2xl">
+  <div class="min-h-dvh flex items-center justify-center bg-background p-6">
+    <main class="w-full max-w-md bg-surface-container-low border border-outline-variant/20 rounded-xl p-8 shadow-2xl">
       <div class="flex items-center gap-3 mb-6">
         <div class="w-10 h-10 rounded-lg bg-primary/15 border border-primary/30 flex items-center justify-center text-primary">
-          <span class="material-symbols-outlined">shield_lock</span>
+          <span class="material-symbols-outlined" aria-hidden="true">shield_lock</span>
         </div>
         <div>
           <h1 class="text-xl font-bold text-on-surface">NetPulse IP</h1>
@@ -63,6 +63,14 @@ async function handleSubmit() {
             }}
           </p>
         </div>
+        <button
+          type="button"
+          @click="toggleLang"
+          :aria-label="lang === 'ar' ? 'EN — Switch to English' : 'عربي — التبديل إلى العربية'"
+          class="ms-auto px-2 py-1 rounded-lg border border-outline-variant/40 text-xs text-on-surface-variant hover:bg-surface-container cursor-pointer"
+        >
+          {{ lang === 'ar' ? 'EN' : 'عربي' }}
+        </button>
       </div>
 
       <div
@@ -78,10 +86,11 @@ async function handleSubmit() {
 
       <form @submit.prevent="handleSubmit" class="space-y-4">
         <div>
-          <label class="block text-xs font-medium text-on-surface-variant mb-1">
+          <label for="login-username" class="block text-xs font-medium text-on-surface-variant mb-1">
             {{ lang === 'ar' ? 'اسم المستخدم' : 'Username' }}
           </label>
           <input
+            id="login-username"
             v-model="username"
             type="text"
             required
@@ -91,10 +100,11 @@ async function handleSubmit() {
         </div>
 
         <div>
-          <label class="block text-xs font-medium text-on-surface-variant mb-1">
+          <label for="login-password" class="block text-xs font-medium text-on-surface-variant mb-1">
             {{ lang === 'ar' ? 'كلمة المرور' : 'Password' }}
           </label>
           <input
+            id="login-password"
             v-model="password"
             type="password"
             required
@@ -104,10 +114,11 @@ async function handleSubmit() {
         </div>
 
         <div v-if="needsSetup">
-          <label class="block text-xs font-medium text-on-surface-variant mb-1">
+          <label for="login-confirm-password" class="block text-xs font-medium text-on-surface-variant mb-1">
             {{ lang === 'ar' ? 'تأكيد كلمة المرور' : 'Confirm Password' }}
           </label>
           <input
+            id="login-confirm-password"
             v-model="confirmPassword"
             type="password"
             required
@@ -116,7 +127,7 @@ async function handleSubmit() {
           />
         </div>
 
-        <div v-if="errorMsg" class="p-2.5 rounded-lg bg-error/15 border border-error/30 text-xs text-error">
+        <div v-if="errorMsg" role="alert" class="p-2.5 rounded-lg bg-error/15 border border-error/30 text-xs text-error">
           {{ errorMsg }}
         </div>
 
@@ -134,6 +145,6 @@ async function handleSubmit() {
           }}
         </button>
       </form>
-    </div>
+    </main>
   </div>
 </template>

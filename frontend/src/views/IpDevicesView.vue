@@ -1,11 +1,14 @@
 <script setup>
-import { ref, computed, onMounted, inject, watch } from 'vue'
+import { ref, computed, onMounted, inject, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiGet, apiPost, apiUpload } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
 import { ipInCidr, ipToInt } from '../utils/network'
+import BaseDialog from '../components/BaseDialog.vue'
+import InlineError from '../components/InlineError.vue'
+import { confirmAction } from '../composables/useConfirm'
 
 const route = useRoute()
 const router = useRouter()
@@ -16,6 +19,7 @@ const refreshTick = inject('refreshTick')
 const selectedSubnet = inject('selectedSubnet', ref(''))
 
 const loading = ref(true)
+const loadError = ref('')
 const overview = ref(null)
 const devices = ref([])
 const searchQuery = ref('')
@@ -108,6 +112,7 @@ const filteredDevices = computed(() => {
 
 async function fetchData(showNotice = false) {
   loading.value = true
+  loadError.value = ''
   try {
     const [ov, dev] = await Promise.all([apiGet('/api/overview'), apiGet('/api/devices')])
     overview.value = ov
@@ -121,10 +126,25 @@ async function fetchData(showNotice = false) {
       )
     }
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
   } finally {
     loading.value = false
   }
+}
+
+const drawerTabs = ['credentials', 'asset', 'history']
+
+function onDrawerTabKeydown(event, key) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const idx = drawerTabs.indexOf(key)
+  let next = idx
+  if (event.key === 'ArrowRight') next = (idx + 1) % drawerTabs.length
+  else if (event.key === 'ArrowLeft') next = (idx - 1 + drawerTabs.length) % drawerTabs.length
+  else if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = drawerTabs.length - 1
+  drawerTab.value = drawerTabs[next]
+  nextTick(() => document.getElementById(`drawer-tab-${drawerTabs[next]}`)?.focus())
 }
 
 async function copyIp(ip) {
@@ -419,7 +439,7 @@ async function runBulkDelete() {
   const msg = lang.value === 'ar'
     ? `هل تريد حذف ${selectedMacs.value.length} جهاز من قاعدة البيانات نهائياً؟`
     : `Permanently delete ${selectedMacs.value.length} selected device(s)?`
-  if (!window.confirm(msg)) return
+  if (!(await confirmAction({ message: msg, danger: true }))) return
   bulkBusy.value = true
   try {
     const res = await apiPost('/api/devices/bulk-delete', { macs: selectedMacs.value })
@@ -721,9 +741,9 @@ watch(
       <div class="xl:col-span-8 flex flex-col bg-surface-container-lowest rounded-xl shadow-sm p-space-lg">
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-space-md pb-space-md">
           <div>
-            <h2 class="font-headline-md text-headline-md text-on-surface">
+            <h1 class="font-headline-md text-headline-md text-on-surface">
               {{ t('Subnet Device Inventory') }}
-            </h2>
+            </h1>
             <p class="font-body-sm text-body-sm text-on-surface-variant">
               {{ t('Live data from SQLite (devices_cache.db)') }}
             </p>
@@ -807,6 +827,7 @@ watch(
               type="button"
               @click="activeFilter = tab.key"
               class="px-space-md py-space-xs rounded-lg font-label-sm text-label-sm transition-colors whitespace-nowrap cursor-pointer"
+              :aria-pressed="activeFilter === tab.key"
               :class="
                 activeFilter === tab.key
                   ? 'bg-primary text-on-primary shadow-sm'
@@ -844,8 +865,11 @@ watch(
           </div>
         </div>
 
-        <div v-if="loading" class="py-space-xl text-center text-on-surface-variant font-body-sm">
-          ...
+        <InlineError v-if="loadError" :message="loadError" @retry="fetchData()" />
+
+        <div v-if="loading" aria-busy="true" class="py-space-xl text-center text-on-surface-variant font-body-sm flex items-center justify-center gap-2">
+          <span class="material-symbols-outlined animate-spin text-[18px]" aria-hidden="true">progress_activity</span>
+          <span>{{ lang === 'ar' ? 'جاري التحميل...' : 'Loading devices…' }}</span>
         </div>
 
         <div v-else class="overflow-x-auto">
@@ -853,19 +877,35 @@ watch(
             <thead>
               <tr class="bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm uppercase">
                 <th v-if="isAdmin" class="py-space-sm ps-space-md w-8 rounded-s-lg">
-                  <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAll" aria-label="Select all devices" />
+                  <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAll" :aria-label="lang === 'ar' ? 'تحديد كل الأجهزة' : 'Select all devices'" />
                 </th>
-                <th class="py-space-sm px-space-md cursor-pointer select-none" :class="{ 'rounded-s-lg': !isAdmin }" @click="toggleSort('name')">
-                  {{ t('State & Host') }} <span v-if="sortKey === 'name'">{{ sortAsc ? '▲' : '▼' }}</span>
+                <th class="py-space-sm px-space-md" :class="{ 'rounded-s-lg': !isAdmin }" :aria-sort="sortKey === 'name' ? (sortAsc ? 'ascending' : 'descending') : 'none'">
+                  <button type="button" class="flex items-center gap-1 cursor-pointer select-none uppercase" @click="toggleSort('name')">
+                    {{ t('State & Host') }}
+                    <span v-if="sortKey === 'name'" aria-hidden="true">{{ sortAsc ? '▲' : '▼' }}</span>
+                    <span v-if="sortKey === 'name'" class="sr-only">{{ sortAsc ? 'sorted ascending' : 'sorted descending' }}</span>
+                  </button>
                 </th>
-                <th class="py-space-sm px-space-md cursor-pointer select-none" @click="toggleSort('ip')">
-                  {{ t('IP Address') }} <span v-if="sortKey === 'ip'">{{ sortAsc ? '▲' : '▼' }}</span>
+                <th class="py-space-sm px-space-md" :aria-sort="sortKey === 'ip' ? (sortAsc ? 'ascending' : 'descending') : 'none'">
+                  <button type="button" class="flex items-center gap-1 cursor-pointer select-none uppercase" @click="toggleSort('ip')">
+                    {{ t('IP Address') }}
+                    <span v-if="sortKey === 'ip'" aria-hidden="true">{{ sortAsc ? '▲' : '▼' }}</span>
+                    <span v-if="sortKey === 'ip'" class="sr-only">{{ sortAsc ? 'sorted ascending' : 'sorted descending' }}</span>
+                  </button>
                 </th>
-                <th class="py-space-sm px-space-md cursor-pointer select-none" @click="toggleSort('vendor')">
-                  {{ t('Hardware / OUI') }} <span v-if="sortKey === 'vendor'">{{ sortAsc ? '▲' : '▼' }}</span>
+                <th class="py-space-sm px-space-md" :aria-sort="sortKey === 'vendor' ? (sortAsc ? 'ascending' : 'descending') : 'none'">
+                  <button type="button" class="flex items-center gap-1 cursor-pointer select-none uppercase" @click="toggleSort('vendor')">
+                    {{ t('Hardware / OUI') }}
+                    <span v-if="sortKey === 'vendor'" aria-hidden="true">{{ sortAsc ? '▲' : '▼' }}</span>
+                    <span v-if="sortKey === 'vendor'" class="sr-only">{{ sortAsc ? 'sorted ascending' : 'sorted descending' }}</span>
+                  </button>
                 </th>
-                <th class="py-space-sm px-space-md cursor-pointer select-none" @click="toggleSort('rtt')">
-                  {{ t('RTT Latency') }} <span v-if="sortKey === 'rtt'">{{ sortAsc ? '▲' : '▼' }}</span>
+                <th class="py-space-sm px-space-md text-end" :aria-sort="sortKey === 'rtt' ? (sortAsc ? 'ascending' : 'descending') : 'none'">
+                  <button type="button" class="flex items-center justify-end gap-1 cursor-pointer select-none uppercase ms-auto" @click="toggleSort('rtt')">
+                    {{ t('RTT Latency') }}
+                    <span v-if="sortKey === 'rtt'" aria-hidden="true">{{ sortAsc ? '▲' : '▼' }}</span>
+                    <span v-if="sortKey === 'rtt'" class="sr-only">{{ sortAsc ? 'sorted ascending' : 'sorted descending' }}</span>
+                  </button>
                 </th>
                 <th class="py-space-sm px-space-md">{{ t('Tags') }}</th>
                 <th class="py-space-sm px-space-md text-end rounded-e-lg">{{ t('Actions') }}</th>
@@ -906,7 +946,7 @@ watch(
                         <span class="font-body-md text-body-md font-semibold text-on-surface truncate">
                           {{ device.custom_name || device.presentation_name || device.hostname || device.ip_address || device.mac_address }}
                         </span>
-                        <span v-if="device.device_type" class="px-1.5 py-0.5 rounded bg-primary/15 text-primary text-[10px] font-medium">
+                        <span v-if="device.device_type" class="px-1.5 py-0.5 rounded bg-primary/15 text-primary text-xs font-medium">
                           {{ device.device_type }}
                         </span>
                       </div>
@@ -927,9 +967,10 @@ watch(
                       type="button"
                       @click="copyIp(device.ip_address)"
                       :title="t('Copy IP')"
-                      class="opacity-0 group-hover:opacity-100 text-outline hover:text-primary transition-opacity cursor-pointer"
+                      :aria-label="t('Copy IP')"
+                      class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-outline hover:text-primary transition-opacity cursor-pointer"
                     >
-                      <span class="material-symbols-outlined text-[16px]">
+                      <span class="material-symbols-outlined text-[16px]" aria-hidden="true">
                         {{ copiedIp === device.ip_address ? 'check' : 'content_copy' }}
                       </span>
                     </button>
@@ -952,8 +993,8 @@ watch(
                   </div>
                 </td>
 
-                <td class="py-space-sm px-space-md" dir="ltr">
-                  <div v-if="device.rtt_median !== null" class="flex flex-col gap-1">
+                <td class="py-space-sm px-space-md text-end tabular-nums" dir="ltr">
+                  <div v-if="device.rtt_median !== null" class="flex flex-col items-end gap-1">
                     <span
                       class="font-data-mono text-data-mono font-medium"
                       :class="
@@ -989,7 +1030,7 @@ watch(
                   >
                     {{ t('Unconfirmed') }}
                   </span>
-                  <span v-else class="font-label-sm text-label-sm text-outline-variant">--</span>
+                  <span v-else class="font-label-sm text-label-sm text-outline">--</span>
                 </td>
 
                 <td class="py-space-sm px-space-md text-end">
@@ -999,51 +1040,56 @@ watch(
                       type="button"
                       @click="confirmDevice(device)"
                       :title="t('Confirm Device')"
+                      :aria-label="t('Confirm Device')"
                       class="p-1 rounded hover:bg-surface-container text-tertiary transition-colors cursor-pointer"
                     >
-                      <span class="material-symbols-outlined text-[18px]">check_circle</span>
+                      <span class="material-symbols-outlined text-[18px]" aria-hidden="true">check_circle</span>
                     </button>
                     <button
                       type="button"
                       @click="openEditModal(device)"
                       :title="t('Edit Name & Credentials')"
+                      :aria-label="t('Edit Name & Credentials')"
                       class="p-1 rounded hover:bg-surface-container text-on-surface-variant hover:text-primary transition-colors cursor-pointer"
                     >
-                      <span class="material-symbols-outlined text-[18px]">{{ isAdmin ? 'edit' : 'visibility' }}</span>
+                      <span class="material-symbols-outlined text-[18px]" aria-hidden="true">{{ isAdmin ? 'edit' : 'visibility' }}</span>
                     </button>
                     <button
                       v-if="device.ip_address"
                       type="button"
                       @click="downloadRdp(device)"
                       :title="t('Download .RDP')"
+                      :aria-label="t('Download .RDP')"
                       class="p-1 rounded hover:bg-surface-container text-on-surface-variant hover:text-primary transition-colors cursor-pointer"
                     >
-                      <span class="material-symbols-outlined text-[18px]">desktop_windows</span>
+                      <span class="material-symbols-outlined text-[18px]" aria-hidden="true">desktop_windows</span>
                     </button>
                     <button
                       v-if="isAdmin"
                       type="button"
                       @click="pingDevice(device)"
                       :title="t('Live Ping')"
+                      :aria-label="t('Live Ping')"
                       class="p-1 rounded hover:bg-surface-container text-on-surface-variant hover:text-primary transition-colors cursor-pointer"
                     >
-                      <span class="material-symbols-outlined text-[18px]">show_chart</span>
+                      <span class="material-symbols-outlined text-[18px]" aria-hidden="true">show_chart</span>
                     </button>
                     <button
                       v-if="isAdmin"
                       type="button"
                       @click="sendWol(device)"
                       :title="t('Wake-on-LAN')"
+                      :aria-label="t('Wake-on-LAN')"
                       class="p-1 rounded hover:bg-surface-container text-on-surface-variant hover:text-primary transition-colors cursor-pointer"
                     >
-                      <span class="material-symbols-outlined text-[18px]">power_settings_new</span>
+                      <span class="material-symbols-outlined text-[18px]" aria-hidden="true">power_settings_new</span>
                     </button>
                   </div>
                 </td>
               </tr>
 
               <tr v-if="!filteredDevices.length">
-                <td colspan="6" class="py-space-lg text-center text-on-surface-variant font-body-sm">
+                <td :colspan="isAdmin ? 7 : 6" class="py-space-lg text-center text-on-surface-variant font-body-sm">
                   {{ t('No devices in database yet.') }}
                 </td>
               </tr>
@@ -1057,9 +1103,9 @@ watch(
         <div class="bg-surface-container-lowest rounded-xl shadow-sm p-space-lg flex flex-col">
           <div class="flex items-center justify-between mb-space-sm">
             <div>
-              <h3 class="font-headline-md text-headline-md text-on-surface">
+              <h2 class="font-headline-md text-headline-md text-on-surface">
                 {{ t('Subnet Utilization') }}
-              </h3>
+              </h2>
               <span class="font-body-sm text-body-sm text-on-surface-variant">
                 {{ t('Tracked address pools from last scan') }}
               </span>
@@ -1087,9 +1133,9 @@ watch(
         </div>
 
         <div class="bg-surface-container-lowest rounded-xl shadow-sm p-space-lg flex flex-col">
-          <h3 class="font-headline-md text-headline-md text-on-surface mb-space-xs">
+          <h2 class="font-headline-md text-headline-md text-on-surface mb-space-xs">
             {{ t('Vendor Distribution') }}
-          </h3>
+          </h2>
           <p class="font-body-sm text-body-sm text-on-surface-variant mb-space-md">
             {{ t('Top hardware manufacturers from MAC OUI lookup') }}
           </p>
@@ -1111,47 +1157,66 @@ watch(
     </div>
 
     <!-- Device Detail Drawer -->
-    <div
+    <BaseDialog
       v-if="editingDevice"
-      role="dialog"
-      aria-modal="true"
-      class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex justify-end"
-      @click.self="closeDrawer"
-      @keydown.esc="closeDrawer"
+      variant="drawer"
+      labelledby="device-drawer-title"
+      @close="closeDrawer"
     >
-      <div class="bg-surface-container-lowest shadow-2xl max-w-lg w-full h-full flex flex-col border-s border-outline-variant/20">
+      <div class="h-full flex flex-col border-s border-outline-variant/20">
         <div class="flex items-center justify-between p-5 border-b border-outline-variant/20">
           <div>
-            <h3 class="font-headline-md text-headline-md text-on-surface">
+            <h3 id="device-drawer-title" class="font-headline-md text-headline-md text-on-surface">
               {{ editingDevice.custom_name || editingDevice.presentation_name || editingDevice.hostname || editingDevice.mac_address }}
             </h3>
             <span class="font-data-mono-sm text-data-mono-sm text-on-surface-variant" dir="ltr">
               {{ editingDevice.ip_address || '--' }} · {{ editingDevice.mac_address }} · {{ editingDevice.vendor }}
             </span>
           </div>
-          <button type="button" @click="closeDrawer" class="text-outline hover:text-on-surface cursor-pointer">
-            <span class="material-symbols-outlined">close</span>
+          <button type="button" @click="closeDrawer" :aria-label="lang === 'ar' ? 'إغلاق تفاصيل الجهاز' : 'Close device details'" class="text-outline hover:text-on-surface cursor-pointer">
+            <span class="material-symbols-outlined" aria-hidden="true">close</span>
           </button>
         </div>
 
         <!-- Drawer Tabs -->
-        <div class="flex border-b border-outline-variant/20 px-5 gap-4 text-xs font-semibold">
+        <div role="tablist" :aria-label="lang === 'ar' ? 'تفاصيل الجهاز' : 'Device details'" class="flex border-b border-outline-variant/20 px-5 gap-4 text-xs font-semibold">
           <button
+            id="drawer-tab-credentials"
+            type="button"
+            role="tab"
+            aria-controls="drawer-panel-credentials"
+            :aria-selected="drawerTab === 'credentials'"
+            :tabindex="drawerTab === 'credentials' ? 0 : -1"
             @click="drawerTab = 'credentials'"
+            @keydown="onDrawerTabKeydown($event, 'credentials')"
             class="py-2.5 border-b-2 transition-colors"
             :class="drawerTab === 'credentials' ? 'border-primary text-primary' : 'border-transparent text-on-surface-variant'"
           >
             {{ lang === 'ar' ? 'البيانات والدخول' : 'Credentials' }}
           </button>
           <button
+            id="drawer-tab-asset"
+            type="button"
+            role="tab"
+            aria-controls="drawer-panel-asset"
+            :aria-selected="drawerTab === 'asset'"
+            :tabindex="drawerTab === 'asset' ? 0 : -1"
             @click="drawerTab = 'asset'"
+            @keydown="onDrawerTabKeydown($event, 'asset')"
             class="py-2.5 border-b-2 transition-colors"
             :class="drawerTab === 'asset' ? 'border-primary text-primary' : 'border-transparent text-on-surface-variant'"
           >
             {{ lang === 'ar' ? 'الأصل والعزل' : 'Asset & Quarantine' }}
           </button>
           <button
+            id="drawer-tab-history"
+            type="button"
+            role="tab"
+            aria-controls="drawer-panel-history"
+            :aria-selected="drawerTab === 'history'"
+            :tabindex="drawerTab === 'history' ? 0 : -1"
             @click="drawerTab = 'history'"
+            @keydown="onDrawerTabKeydown($event, 'history')"
             class="py-2.5 border-b-2 transition-colors"
             :class="drawerTab === 'history' ? 'border-primary text-primary' : 'border-transparent text-on-surface-variant'"
           >
@@ -1161,37 +1226,37 @@ watch(
 
         <div class="flex-1 overflow-y-auto p-5 space-y-4">
           <!-- Tab 1: Credentials -->
-          <div v-if="drawerTab === 'credentials'" class="space-y-3">
+          <div v-show="drawerTab === 'credentials'" id="drawer-panel-credentials" role="tabpanel" aria-labelledby="drawer-tab-credentials" tabindex="0" class="space-y-3">
             <div>
-              <label class="block text-xs text-on-surface-variant mb-1">{{ t('Custom Name') }}</label>
-              <input v-model="editForm.custom_name" :disabled="!isAdmin" type="text" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-sm" />
+              <label for="ip-custom-name" class="block text-xs text-on-surface-variant mb-1">{{ t('Custom Name') }}</label>
+              <input id="ip-custom-name" v-model="editForm.custom_name" :disabled="!isAdmin" type="text" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-sm" />
             </div>
             <div>
-              <label class="block text-xs text-on-surface-variant mb-1">{{ t('Remote Username') }}</label>
-              <input v-model="editForm.remote_user" :disabled="!isAdmin" type="text" dir="ltr" class="w-full bg-surface-container-low px-3 py-2 rounded-lg font-mono text-sm" />
+              <label for="ip-remote-user" class="block text-xs text-on-surface-variant mb-1">{{ t('Remote Username') }}</label>
+              <input id="ip-remote-user" v-model="editForm.remote_user" :disabled="!isAdmin" type="text" dir="ltr" class="w-full bg-surface-container-low px-3 py-2 rounded-lg font-mono text-sm" />
             </div>
             <div v-if="isAdmin">
               <div class="flex items-center justify-between mb-1">
-                <label class="text-xs text-on-surface-variant">{{ t('Remote Password') }}</label>
-                <button type="button" @click="revealPassword" class="text-[11px] text-primary hover:underline">
+                <label for="ip-remote-password" class="text-xs text-on-surface-variant">{{ t('Remote Password') }}</label>
+                <button type="button" @click="revealPassword" class="text-xs text-primary hover:underline">
                   {{ lang === 'ar' ? 'إظهار كلمة المرور المحفوظة' : 'Reveal stored password' }}
                 </button>
               </div>
-              <input v-model="editForm.remote_password" type="password" dir="ltr" :placeholder="t('Leave blank to keep existing password')" class="w-full bg-surface-container-low px-3 py-2 rounded-lg font-mono text-sm" />
+              <input id="ip-remote-password" v-model="editForm.remote_password" type="password" dir="ltr" :placeholder="t('Leave blank to keep existing password')" class="w-full bg-surface-container-low px-3 py-2 rounded-lg font-mono text-sm" />
               <div v-if="revealedPassword" class="mt-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-xs font-mono text-amber-900 select-all" dir="ltr">
                 {{ revealedPassword }}
               </div>
-              <div v-if="editingDevice.password_changed_at" class="text-[11px] text-on-surface-variant mt-1">
+              <div v-if="editingDevice.password_changed_at" class="text-xs text-on-surface-variant mt-1">
                 {{ lang === 'ar' ? 'آخر تغيير:' : 'Last rotated:' }} {{ editingDevice.password_changed_at }}
               </div>
             </div>
             <div>
-              <label class="block text-xs text-on-surface-variant mb-1">{{ t('Tags (comma-separated)') }}</label>
-              <input v-model="editForm.tags" :disabled="!isAdmin" type="text" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-sm" />
+              <label for="ip-tags" class="block text-xs text-on-surface-variant mb-1">{{ t('Tags (comma-separated)') }}</label>
+              <input id="ip-tags" v-model="editForm.tags" :disabled="!isAdmin" type="text" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-sm" />
             </div>
             <div>
-              <label class="block text-xs text-on-surface-variant mb-1">{{ t('Notes') }}</label>
-              <textarea v-model="editForm.notes" :disabled="!isAdmin" rows="3" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-sm"></textarea>
+              <label for="ip-notes" class="block text-xs text-on-surface-variant mb-1">{{ t('Notes') }}</label>
+              <textarea id="ip-notes" v-model="editForm.notes" :disabled="!isAdmin" rows="3" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-sm"></textarea>
             </div>
             <div v-if="isAdmin" class="pt-2 flex justify-end">
               <button type="button" @click="saveCredentials" :disabled="savingCredentials" class="px-4 py-2 rounded-lg bg-primary text-on-primary text-xs font-semibold">
@@ -1201,28 +1266,28 @@ watch(
           </div>
 
           <!-- Tab 2: Asset Lifecycle & Quarantine -->
-          <div v-if="drawerTab === 'asset'" class="space-y-3">
+          <div v-show="drawerTab === 'asset'" id="drawer-panel-asset" role="tabpanel" aria-labelledby="drawer-tab-asset" tabindex="0" class="space-y-3">
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'المالك' : 'Owner' }}</label>
-                <input v-model="assetForm.owner" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs" />
+                <label for="ip-asset-owner" class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'المالك' : 'Owner' }}</label>
+                <input id="ip-asset-owner" v-model="assetForm.owner" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs" />
               </div>
               <div>
-                <label class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'الموقع / الغرفة' : 'Location / Room' }}</label>
-                <input v-model="assetForm.location" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs" />
+                <label for="ip-asset-location" class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'الموقع / الغرفة' : 'Location / Room' }}</label>
+                <input id="ip-asset-location" v-model="assetForm.location" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs" />
               </div>
               <div>
-                <label class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'رمز الأصل' : 'Asset Tag' }}</label>
-                <input v-model="assetForm.asset_tag" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs font-mono" />
+                <label for="ip-asset-tag" class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'رمز الأصل' : 'Asset Tag' }}</label>
+                <input id="ip-asset-tag" v-model="assetForm.asset_tag" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs font-mono" />
               </div>
               <div>
-                <label class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'انتهاء الضمان' : 'Warranty Expiry' }}</label>
-                <input v-model="assetForm.warranty_expiry" :disabled="!isAdmin" type="date" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs" />
+                <label for="ip-asset-warranty" class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'انتهاء الضمان' : 'Warranty Expiry' }}</label>
+                <input id="ip-asset-warranty" v-model="assetForm.warranty_expiry" :disabled="!isAdmin" type="date" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs" />
               </div>
             </div>
             <div>
-              <label class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'الأهمية' : 'Criticality' }}</label>
-              <select v-model="assetForm.criticality" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs">
+              <label for="ip-asset-criticality" class="block text-xs text-on-surface-variant mb-1">{{ lang === 'ar' ? 'الأهمية' : 'Criticality' }}</label>
+              <select id="ip-asset-criticality" v-model="assetForm.criticality" :disabled="!isAdmin" class="w-full bg-surface-container-low px-3 py-2 rounded-lg text-xs">
                 <option value="low">low</option>
                 <option value="normal">normal</option>
                 <option value="high">high</option>
@@ -1245,10 +1310,10 @@ watch(
           </div>
 
           <!-- Tab 3: History & Events -->
-          <div v-if="drawerTab === 'history'" class="space-y-4 text-xs">
+          <div v-show="drawerTab === 'history'" id="drawer-panel-history" role="tabpanel" aria-labelledby="drawer-tab-history" tabindex="0" class="space-y-4 text-xs">
             <div v-if="editingDevice.identity_services?.length" class="p-3 rounded-lg bg-surface-container-low">
               <div class="font-semibold mb-1">{{ lang === 'ar' ? 'خدمات mDNS / SSDP:' : 'Discovered Services:' }}</div>
-              <div class="font-mono text-[11px] text-on-surface-variant">{{ editingDevice.identity_services.join(', ') }}</div>
+              <div class="font-mono text-xs text-on-surface-variant">{{ editingDevice.identity_services.join(', ') }}</div>
             </div>
             <div>
               <div class="font-semibold mb-1.5">{{ lang === 'ar' ? 'سجل عناوين IP' : 'IP History' }}</div>
@@ -1260,7 +1325,7 @@ watch(
             <div>
               <div class="font-semibold mb-1.5">{{ lang === 'ar' ? 'آخر الأحداث' : 'Recent Events' }}</div>
               <div v-for="(ev, idx) in (deviceDetail?.events || []).slice(0, 15)" :key="idx" class="py-1.5 border-b border-outline-variant/10">
-                <div class="flex justify-between text-[11px] text-on-surface-variant">
+                <div class="flex justify-between text-xs text-on-surface-variant">
                   <span>{{ ev.category }}</span>
                   <span class="font-mono">{{ ev.ts }}</span>
                 </div>
@@ -1270,6 +1335,6 @@ watch(
           </div>
         </div>
       </div>
-    </div>
+    </BaseDialog>
   </div>
 </template>

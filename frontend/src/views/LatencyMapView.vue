@@ -5,6 +5,7 @@ import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
 import { ipInCidr } from '../utils/network'
+import InlineError from '../components/InlineError.vue'
 
 const { isAdmin } = useAuth()
 const { t, lang } = useI18n()
@@ -13,6 +14,7 @@ const refreshTick = inject('refreshTick')
 const selectedSubnet = inject('selectedSubnet', ref(''))
 
 const loading = ref(true)
+const loadError = ref('')
 const sweeping = ref(false)
 const nodes = ref([])
 const clusters = ref([])
@@ -64,6 +66,7 @@ const selectedNeighbors = computed(() => {
 
 async function fetchLatency() {
   loading.value = true
+  loadError.value = ''
   try {
     const data = await apiGet('/api/latency')
     nodes.value = data.nodes || []
@@ -73,7 +76,7 @@ async function fetchLatency() {
       selectedMac.value = nodes.value[0].mac
     }
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
   } finally {
     loading.value = false
   }
@@ -166,6 +169,33 @@ function resetView() {
   panY.value = 0
 }
 
+function onCanvasKeydown(e) {
+  const step = 24
+  if (e.key === 'ArrowUp') {
+    panY.value -= step
+  } else if (e.key === 'ArrowDown') {
+    panY.value += step
+  } else if (e.key === 'ArrowLeft') {
+    panX.value -= step
+  } else if (e.key === 'ArrowRight') {
+    panX.value += step
+  } else if (e.key === '+' || e.key === '=') {
+    adjustZoom(1.15)
+  } else if (e.key === '-') {
+    adjustZoom(0.85)
+  } else if (e.key === '0') {
+    resetView()
+  } else {
+    return
+  }
+  e.preventDefault()
+}
+
+function nodeLabel(node) {
+  const rtt = node.rtt_median !== null ? `${node.rtt_median} ms` : node.status
+  return `${node.name}, ${node.ip}, ${rtt}`
+}
+
 onMounted(fetchLatency)
 watch(() => refreshTick?.value, fetchLatency)
 </script>
@@ -226,6 +256,8 @@ watch(() => refreshTick?.value, fetchLatency)
       </div>
     </div>
 
+    <InlineError v-if="loadError" :message="loadError" @retry="fetchLatency" />
+
     <div class="grid grid-cols-1 xl:grid-cols-12 gap-gutter mt-space-sm">
       <!-- LEFT: Interactive Zoom/Pan Concentric Latency Radar -->
       <div class="xl:col-span-8 flex flex-col gap-space-md">
@@ -247,45 +279,52 @@ watch(() => refreshTick?.value, fetchLatency)
             </div>
 
             <div class="flex items-center gap-1 bg-surface-container-low/80 p-1 rounded-lg">
-              <span class="hidden sm:inline text-[11px] text-on-surface-variant px-2">
-                {{ t('Scroll to zoom · Drag to pan') }}
+              <span class="hidden sm:inline text-xs text-on-surface-variant px-2">
+                {{ t('Scroll to zoom · Drag to pan') }} · {{ lang === 'ar' ? 'الأسهم للتحريك، +/− للتكبير' : 'arrows to pan, +/− to zoom' }}
               </span>
               <button
                 type="button"
                 @click="adjustZoom(0.85)"
                 class="w-7 h-7 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-lowest cursor-pointer"
                 title="Zoom Out"
+                aria-label="Zoom out"
               >
-                <span class="material-symbols-outlined text-[16px]">remove</span>
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">remove</span>
               </button>
               <button
                 type="button"
                 @click="adjustZoom(1.15)"
                 class="w-7 h-7 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-lowest cursor-pointer"
                 title="Zoom In"
+                aria-label="Zoom in"
               >
-                <span class="material-symbols-outlined text-[16px]">add</span>
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">add</span>
               </button>
               <button
                 type="button"
                 @click="resetView"
                 class="w-7 h-7 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-lowest cursor-pointer"
                 title="Reset View"
+                aria-label="Reset view"
               >
-                <span class="material-symbols-outlined text-[16px]">restart_alt</span>
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">restart_alt</span>
               </button>
             </div>
           </div>
 
-          <!-- Viewport with wheel zoom + mouse drag -->
+          <!-- Viewport with wheel zoom + mouse drag, keyboard pan/zoom -->
           <div
-            class="relative w-full aspect-[4/3] sm:aspect-[16/10] bg-surface-container-low/40 rounded-xl overflow-hidden select-none"
+            class="relative w-full aspect-[4/3] sm:aspect-[16/10] bg-surface-container-low/40 rounded-xl overflow-hidden select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             :class="isDragging ? 'cursor-grabbing' : 'cursor-grab'"
+            tabindex="0"
+            role="region"
+            :aria-label="lang === 'ar' ? 'منطقة خريطة زمن الاستجابة. استخدم الأسهم للتحريك، و+ و− للتكبير، و0 لإعادة الضبط.' : 'Latency radar viewport. Use arrow keys to pan, plus and minus to zoom, 0 to reset.'"
             @wheel.prevent="onWheelZoom"
             @mousedown="onMouseDown"
             @mousemove="onMouseMove"
             @mouseup="stopDragging"
             @mouseleave="stopDragging"
+            @keydown="onCanvasKeydown"
           >
             <!-- Transformable Canvas -->
             <div
@@ -340,36 +379,41 @@ watch(() => refreshTick?.value, fetchLatency)
                 class="absolute z-30 w-10 h-10 rounded-xl bg-on-primary-container text-on-primary shadow-lg flex items-center justify-center"
                 style="top: 50%; left: 50%; transform: translate(-50%, -50%)"
               >
-                <span class="material-symbols-outlined text-[20px]">radar</span>
+                <span class="material-symbols-outlined text-[20px]" aria-hidden="true">radar</span>
               </div>
 
               <!-- Real Device Nodes -->
-              <div
+              <button
                 v-for="node in visibleNodes"
                 :key="node.mac"
+                type="button"
                 @click.stop="selectedMac = node.mac; pingResult = ''"
                 @mouseenter="hoveredMac = node.mac"
                 @mouseleave="hoveredMac = ''"
+                @focus="hoveredMac = node.mac"
+                @blur="hoveredMac = ''"
                 @mousedown.stop
-                class="absolute group cursor-pointer"
+                class="absolute group cursor-pointer bg-transparent border-0 p-0 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                 :class="selectedMac === node.mac || hoveredMac === node.mac ? 'z-40' : 'z-20'"
                 :style="{ top: node.y_pct + '%', left: node.x_pct + '%', transform: 'translate(-50%, -50%)' }"
+                :aria-label="nodeLabel(node)"
+                :aria-pressed="selectedMac === node.mac"
               >
-                <div
+                <span
                   class="w-8 h-8 rounded-lg flex items-center justify-center transition-transform group-hover:scale-110 shadow-sm"
                   :class="
                     selectedMac === node.mac
-                      ? 'bg-primary-container text-on-primary ring-4 ring-primary-container/30'
+                      ? 'bg-primary-container text-on-primary-container ring-4 ring-primary-container/30'
                       : node.rtt_median !== null && node.rtt_median > 45
                         ? 'bg-error-container text-on-error-container'
                         : 'bg-surface-container-lowest border border-primary/40 text-primary'
                   "
                 >
-                  <span class="material-symbols-outlined text-[16px]">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">
                     {{ node.is_infra ? 'router' : 'devices' }}
                   </span>
-                </div>
-                <div
+                </span>
+                <span
                   v-if="isLabelVisible(node)"
                   class="absolute left-1/2 -translate-x-1/2 max-w-[140px] truncate whitespace-nowrap px-1.5 py-0.5 rounded shadow-sm text-center pointer-events-none"
                   :class="[
@@ -383,8 +427,8 @@ watch(() => refreshTick?.value, fetchLatency)
                   <span class="font-data-mono-sm text-data-mono-sm font-semibold">
                     {{ node.name }} · {{ node.rtt_median !== null ? `${node.rtt_median}ms` : node.status }}
                   </span>
-                </div>
-              </div>
+                </span>
+              </button>
             </div>
           </div>
         </div>
@@ -397,12 +441,12 @@ watch(() => refreshTick?.value, fetchLatency)
             class="bg-surface-container-lowest p-space-md rounded-xl shadow-sm flex flex-col justify-between"
           >
             <span class="font-label-sm text-label-sm uppercase text-on-surface-variant">
-              Cluster #{{ c.id + 1 }}
+              {{ t('Cluster #') }}{{ c.id + 1 }}
             </span>
             <div class="my-space-xs">
               <div class="font-headline-md text-headline-md text-on-surface">{{ c.count }}</div>
               <div class="font-data-mono-sm text-data-mono-sm text-primary font-medium" dir="ltr">
-                Avg RTT: {{ c.avg_rtt !== null ? `${c.avg_rtt} ms` : '--' }}
+                {{ t('Avg RTT:') }} {{ c.avg_rtt !== null ? `${c.avg_rtt} ms` : '--' }}
               </div>
             </div>
           </div>
@@ -423,9 +467,9 @@ watch(() => refreshTick?.value, fetchLatency)
                 </span>
               </div>
               <div>
-                <h3 class="font-headline-md text-headline-md text-on-surface font-bold leading-tight">
+                <h2 class="font-headline-md text-headline-md text-on-surface font-bold leading-tight">
                   {{ selectedNode.name }}
-                </h3>
+                </h2>
                 <span class="font-data-mono text-data-mono text-on-surface-variant" dir="ltr">
                   {{ selectedNode.ip }}
                 </span>
@@ -447,10 +491,10 @@ watch(() => refreshTick?.value, fetchLatency)
           </div>
 
           <div class="grid grid-cols-4 text-center bg-surface-container-low p-space-sm rounded-lg font-data-mono-sm text-data-mono-sm" dir="ltr">
-            <div><span class="block text-outline text-[10px]">MIN</span>{{ selectedNode.rtt_min ?? '--' }}</div>
-            <div><span class="block text-outline text-[10px]">MED</span>{{ selectedNode.rtt_median ?? '--' }}</div>
-            <div><span class="block text-outline text-[10px]">MAX</span>{{ selectedNode.rtt_max ?? '--' }}</div>
-            <div><span class="block text-outline text-[10px]">JITTER</span>{{ selectedNode.jitter ?? '--' }}</div>
+            <div><span class="block text-outline text-xs">MIN</span>{{ selectedNode.rtt_min ?? '--' }}</div>
+            <div><span class="block text-outline text-xs">MED</span>{{ selectedNode.rtt_median ?? '--' }}</div>
+            <div><span class="block text-outline text-xs">MAX</span>{{ selectedNode.rtt_max ?? '--' }}</div>
+            <div><span class="block text-outline text-xs">JITTER</span>{{ selectedNode.jitter ?? '--' }}</div>
           </div>
 
           <div class="flex flex-col gap-space-xs">
@@ -458,23 +502,25 @@ watch(() => refreshTick?.value, fetchLatency)
               {{ t('Nearest Network Neighbors') }}
             </span>
             <div class="flex flex-col gap-1.5">
-              <div
+              <button
                 v-for="nbr in selectedNeighbors"
                 :key="nbr.mac"
+                type="button"
                 @click="selectedMac = nbr.mac"
-                class="flex items-center justify-between p-2 rounded-lg bg-surface-container-low hover:bg-surface-container transition-colors cursor-pointer"
+                class="flex items-center justify-between w-full p-2 rounded-lg bg-surface-container-low hover:bg-surface-container transition-colors cursor-pointer border-0 text-start focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                :aria-label="`${nbr.name}, ${nbr.ip}, ${nbr.rtt_median !== null ? nbr.rtt_median + ' ms' : 'no latency'}`"
               >
-                <div class="flex flex-col">
+                <span class="flex flex-col">
                   <span class="font-body-md text-body-md font-medium text-on-surface">{{ nbr.name }}</span>
                   <span class="font-data-mono-sm text-data-mono-sm text-on-surface-variant" dir="ltr">{{ nbr.ip }}</span>
-                </div>
-                <div class="text-end" dir="ltr">
+                </span>
+                <span class="text-end" dir="ltr">
                   <span class="font-data-mono text-data-mono-sm text-tertiary font-semibold">
                     {{ nbr.rtt_median !== null ? `${nbr.rtt_median} ms` : '--' }}
                   </span>
-                  <span class="block text-[10px] text-outline">dist {{ nbr.distance }}</span>
-                </div>
-              </div>
+                  <span class="block text-xs text-outline">dist {{ nbr.distance }}</span>
+                </span>
+              </button>
             </div>
           </div>
 
@@ -482,9 +528,9 @@ watch(() => refreshTick?.value, fetchLatency)
             v-if="isAdmin"
             type="button"
             @click="pingSelected"
-            class="flex items-center justify-center gap-1.5 py-2 px-space-sm rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-secondary transition-colors shadow-sm cursor-pointer"
+            class="flex items-center justify-center gap-1.5 py-2 px-space-sm rounded-lg bg-primary text-on-primary font-label-md text-label-md hover:bg-secondary transition-colors shadow-sm cursor-pointer"
           >
-            <span class="material-symbols-outlined text-[16px]">sync_alt</span>
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">sync_alt</span>
             <span>{{ t('Live Ping (4 ICMP)') }}</span>
           </button>
 

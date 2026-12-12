@@ -1,9 +1,10 @@
 <script setup>
-import { ref, onMounted, onUnmounted, provide, watch } from 'vue'
+import { ref, onMounted, onUnmounted, provide, watch, nextTick } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import AppSidebar from './components/AppSidebar.vue'
 import AppHeader from './components/AppHeader.vue'
 import ToastContainer from './components/ToastContainer.vue'
+import ConfirmDialog from './components/ConfirmDialog.vue'
 import GlobalSearchModal from './components/GlobalSearchModal.vue'
 import { apiGet, apiPost, setUnauthorizedHandler } from './api/client'
 import { useAuth } from './composables/useAuth'
@@ -28,6 +29,7 @@ const unreadAlerts = ref(0)
 const liveHealth = ref({ running: true, stale: false, jobs: {} })
 const searchOpen = ref(false)
 const sidebarOpen = ref(false)
+const mainRef = ref(null)
 let eventSource = null
 let sseErrorCount = 0
 
@@ -155,6 +157,15 @@ function onKeyDown(e) {
   }
 }
 
+// Move focus to the new page on SPA navigation so screen readers announce it.
+watch(
+  () => route.path,
+  async () => {
+    await nextTick()
+    mainRef.value?.focus()
+  }
+)
+
 watch(isAuthenticated, (authed) => {
   if (authed) {
     loadHeaderSummary()
@@ -179,21 +190,29 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="route.path === '/login'" class="min-h-screen bg-background text-on-surface">
+  <div v-if="route.path === '/login'" class="min-h-dvh bg-background text-on-surface">
     <RouterView />
     <ToastContainer />
   </div>
 
-  <div v-else class="min-h-screen bg-background text-on-surface">
+  <div v-else class="min-h-dvh bg-background text-on-surface">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:start-2 focus:z-[100] focus:px-3 focus:py-2 focus:rounded-lg focus:bg-primary focus:text-on-primary"
+    >
+      {{ lang === 'ar' ? 'تخطَّ إلى المحتوى' : 'Skip to content' }}
+    </a>
     <div
       v-if="sidebarOpen"
+      aria-hidden="true"
       class="fixed inset-0 bg-black/40 z-40 lg:hidden"
       @click="sidebarOpen = false"
     ></div>
     <AppSidebar :open="sidebarOpen" @close="sidebarOpen = false" />
 
-    <div class="lg:ps-64 transition-[padding]">
+    <div class="lg:ps-64 transition-[padding]" :inert="sidebarOpen">
       <AppHeader
+        :sidebar-open="sidebarOpen"
         v-model:selectedSubnet="selectedSubnet"
         :subnets="subnets"
         :onlineCount="onlineCount"
@@ -207,14 +226,14 @@ onUnmounted(() => {
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
       />
 
-      <main class="w-full pt-20 bg-background px-gutter min-h-screen">
+      <main id="main-content" ref="mainRef" tabindex="-1" class="w-full pt-20 bg-background px-gutter min-h-dvh focus:outline-none">
         <!-- Persistent Unconfirmed Devices Banner -->
         <div
           v-if="unconfirmedCount > 0"
           class="mt-4 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-300 flex items-center justify-between gap-3 text-xs"
         >
           <div class="flex items-center gap-2 text-amber-900 font-medium">
-            <span class="material-symbols-outlined text-[18px] text-amber-700">warning</span>
+            <span class="material-symbols-outlined text-[18px] text-amber-700" aria-hidden="true">warning</span>
             <span>
               {{
                 lang === 'ar'
@@ -224,6 +243,7 @@ onUnmounted(() => {
             </span>
           </div>
           <button
+            type="button"
             @click="$router.push('/')"
             class="px-2.5 py-1 rounded bg-amber-200/80 text-amber-950 hover:bg-amber-300 font-semibold cursor-pointer"
           >
@@ -236,6 +256,7 @@ onUnmounted(() => {
     </div>
 
     <GlobalSearchModal :open="searchOpen" @close="searchOpen = false" />
+    <ConfirmDialog />
     <ToastContainer />
   </div>
 </template>

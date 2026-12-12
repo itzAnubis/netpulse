@@ -4,6 +4,9 @@ import { apiGet, apiPost, apiPut, apiDelete } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
+import BaseDialog from '../components/BaseDialog.vue'
+import { confirmAction } from '../composables/useConfirm'
+import InlineError from '../components/InlineError.vue'
 
 const { isAdmin } = useAuth()
 const { lang } = useI18n()
@@ -11,6 +14,7 @@ const { showToast } = useToast()
 const refreshTick = inject('refreshTick', ref(0))
 
 const loading = ref(true)
+const loadError = ref('')
 const groups = ref([])
 const allDevices = ref([])
 
@@ -180,6 +184,7 @@ const failedMacsInResult = computed(() =>
 
 async function loadData() {
   loading.value = true
+  loadError.value = ''
   try {
     const [grpRes, devRes] = await Promise.all([
       apiGet('/api/groups'),
@@ -188,7 +193,7 @@ async function loadData() {
     groups.value = grpRes.groups || []
     allDevices.value = devRes.devices || []
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
   } finally {
     loading.value = false
   }
@@ -333,7 +338,7 @@ async function removeGroup(g) {
     lang.value === 'ar'
       ? `هل تريد حذف مجموعة "${g.name}"؟`
       : `Delete PC group "${g.name}"?`
-  if (!window.confirm(msg)) return
+  if (!(await confirmAction({ message: msg, danger: true }))) return
   try {
     await apiDelete(`/api/groups/${g.id}`)
     showToast(lang.value === 'ar' ? 'تم حذف المجموعة' : 'Group deleted', 'info')
@@ -369,7 +374,7 @@ async function runGroupAction(group, mode, overridePayload = {}, macsOverride = 
       lang.value === 'ar'
         ? `هل تريد وضع جميع أجهزة "${group.name}" في وضع السكون (Sleep)؟`
         : `Put all PCs in "${group.name}" to Sleep?`
-    if (!window.confirm(confirmMsg)) return
+    if (!(await confirmAction({ message: confirmMsg, danger: true }))) return
   }
 
   if (isShutdown) {
@@ -377,7 +382,7 @@ async function runGroupAction(group, mode, overridePayload = {}, macsOverride = 
       lang.value === 'ar'
         ? `هل تريد إيقاف تشغيل جميع أجهزة "${group.name}" (Shutdown)؟`
         : `Shut down all PCs in "${group.name}"?`
-    if (!window.confirm(confirmMsg)) return
+    if (!(await confirmAction({ message: confirmMsg, danger: true }))) return
   }
 
   execTitle.value = isWolOnly
@@ -705,13 +710,15 @@ onUnmounted(stopExecTimer)
           v-if="isAdmin"
           type="button"
           @click="openCreateModal"
-          class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-container text-on-primary hover:bg-primary font-label-md text-label-md shadow-sm transition-colors cursor-pointer"
+          class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-on-primary hover:bg-secondary font-label-md text-label-md shadow-sm transition-colors cursor-pointer"
         >
           <span class="material-symbols-outlined text-[18px]">add_circle</span>
           <span>{{ lang === 'ar' ? 'مجموعة جديدة' : 'New PC Group' }}</span>
         </button>
       </div>
     </div>
+
+    <InlineError v-if="loadError" :message="loadError" @retry="loadData" />
 
     <!-- Summary KPI Strip -->
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-gutter">
@@ -784,7 +791,7 @@ onUnmounted(stopExecTimer)
         v-if="isAdmin"
         type="button"
         @click="openCreateModal"
-        class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-container text-on-primary hover:bg-primary font-label-md text-label-md cursor-pointer"
+        class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-on-primary hover:bg-secondary font-label-md text-label-md cursor-pointer"
       >
         <span class="material-symbols-outlined text-[18px]">add</span>
         <span>{{ lang === 'ar' ? 'إنشاء أول مجموعة' : 'Create First Group' }}</span>
@@ -809,7 +816,7 @@ onUnmounted(stopExecTimer)
                   {{ g.name }}
                 </h2>
                 <span
-                  class="px-2 py-0.5 rounded-full text-[11px] font-semibold border"
+                  class="px-2 py-0.5 rounded-full text-xs font-semibold border"
                   :class="colorStyle(g.color).badge"
                   dir="ltr"
                 >
@@ -826,17 +833,19 @@ onUnmounted(stopExecTimer)
                 type="button"
                 @click="openEditModal(g)"
                 :title="lang === 'ar' ? 'تعديل المجموعة' : 'Edit Group'"
+                :aria-label="lang === 'ar' ? 'تعديل المجموعة' : 'Edit group'"
                 class="p-1.5 rounded-lg hover:bg-surface-container text-on-surface-variant hover:text-primary transition-colors cursor-pointer"
               >
-                <span class="material-symbols-outlined text-[18px]">edit</span>
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true">edit</span>
               </button>
               <button
                 type="button"
                 @click="removeGroup(g)"
                 :title="lang === 'ar' ? 'حذف المجموعة' : 'Delete Group'"
+                :aria-label="lang === 'ar' ? 'حذف المجموعة' : 'Delete group'"
                 class="p-1.5 rounded-lg hover:bg-error/15 text-on-surface-variant hover:text-error transition-colors cursor-pointer"
               >
-                <span class="material-symbols-outlined text-[18px]">delete</span>
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true">delete</span>
               </button>
             </div>
           </div>
@@ -863,7 +872,7 @@ onUnmounted(stopExecTimer)
               </div>
 
               <span
-                class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium"
                 :class="
                   g.has_credentials
                     ? 'bg-emerald-500/15 text-emerald-700'
@@ -881,7 +890,7 @@ onUnmounted(stopExecTimer)
               </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-on-surface-variant">
+            <div class="flex flex-wrap items-center gap-1.5 text-xs text-on-surface-variant">
               <span class="px-1.5 py-0.5 rounded bg-surface-container">
                 {{ lang === 'ar' ? 'الوضع:' : 'Mode:' }} {{ g.default_window_mode }}
               </span>
@@ -899,7 +908,7 @@ onUnmounted(stopExecTimer)
 
           <!-- Member PCs Pills -->
           <div>
-            <div class="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant mb-1.5">
+            <div class="text-xs font-semibold uppercase tracking-wider text-on-surface-variant mb-1.5">
               {{ lang === 'ar' ? 'الأجهزة الأعضاء' : 'Member PCs' }} ({{ g.total_count }})
             </div>
             <div v-if="!g.members.length" class="text-xs text-on-surface-variant italic">
@@ -918,7 +927,7 @@ onUnmounted(stopExecTimer)
                 <span class="font-medium text-on-surface max-w-[140px] truncate">
                   {{ m.custom_name || m.hostname || m.mac_address }}
                 </span>
-                <span class="font-data-mono text-[11px] text-on-surface-variant" dir="ltr">
+                <span class="font-data-mono text-xs text-on-surface-variant" dir="ltr">
                   {{ m.current_ip || '--' }}
                 </span>
                 <span
@@ -978,7 +987,7 @@ onUnmounted(stopExecTimer)
             type="button"
             :disabled="!g.total_count || !formatGroupUrl(g)"
             @click="runGroupAction(g, 'launch-browser')"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary-container text-on-primary hover:bg-primary text-xs font-semibold disabled:opacity-40 transition-colors cursor-pointer"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-on-primary hover:bg-secondary text-xs font-semibold disabled:opacity-40 transition-colors cursor-pointer"
           >
             <span class="material-symbols-outlined text-[16px]">open_in_browser</span>
             <span>{{ lang === 'ar' ? 'فتح المتصفح' : 'Open Browser' }}</span>
@@ -1008,14 +1017,14 @@ onUnmounted(stopExecTimer)
     </div>
 
     <!-- Create / Edit Group Modal -->
-    <div
+    <BaseDialog
       v-if="editorOpen"
-      role="dialog"
-      aria-modal="true"
-      class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="closeGroupEditor"
+      size="3xl"
+      :scroll="false"
+      :title="lang === 'ar' ? 'محرر مجموعة الأجهزة' : 'PC group editor'"
+      @close="closeGroupEditor"
     >
-      <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+      <div class="rounded-2xl border border-outline-variant/30 max-h-[85dvh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
           <h3 class="font-headline-md text-headline-md text-on-surface">
             {{
@@ -1027,9 +1036,10 @@ onUnmounted(stopExecTimer)
           <button
             type="button"
             @click="closeGroupEditor"
+            aria-label="Close group editor"
             class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
           >
-            <span class="material-symbols-outlined text-[20px]">close</span>
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
           </button>
         </div>
 
@@ -1037,10 +1047,11 @@ onUnmounted(stopExecTimer)
           <!-- Basic Info -->
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div class="md:col-span-2">
-              <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+              <label for="group-name" class="block text-xs font-semibold text-on-surface-variant mb-1">
                 {{ lang === 'ar' ? 'اسم المجموعة *' : 'Group Name *' }}
               </label>
               <input
+                id="group-name"
                 v-model="groupForm.name"
                 type="text"
                 :placeholder="lang === 'ar' ? 'مثال: معمل الحاسوب 1' : 'e.g. Computer Lab 1'"
@@ -1058,6 +1069,8 @@ onUnmounted(stopExecTimer)
                   :key="c"
                   type="button"
                   @click="groupForm.color = c"
+                  :aria-label="`${c} badge color`"
+                  :aria-pressed="groupForm.color === c"
                   class="w-6 h-6 rounded-full cursor-pointer transition-transform"
                   :class="[
                     colorStyle(c).dot,
@@ -1068,10 +1081,11 @@ onUnmounted(stopExecTimer)
             </div>
 
             <div class="md:col-span-3">
-              <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+              <label for="group-description" class="block text-xs font-semibold text-on-surface-variant mb-1">
                 {{ lang === 'ar' ? 'الوصف' : 'Description' }}
               </label>
               <input
+                id="group-description"
                 v-model="groupForm.description"
                 type="text"
                 :placeholder="lang === 'ar' ? 'وصف اختياري للمجموعة...' : 'Optional notes about this lab or group...'"
@@ -1113,10 +1127,11 @@ onUnmounted(stopExecTimer)
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+                <label for="group-remote-user" class="block text-xs font-semibold text-on-surface-variant mb-1">
                   {{ lang === 'ar' ? 'اسم المستخدم (Local / Domain Admin)' : 'Windows Username' }}
                 </label>
                 <input
+                  id="group-remote-user"
                   v-model="groupForm.remote_user"
                   type="text"
                   dir="ltr"
@@ -1126,10 +1141,11 @@ onUnmounted(stopExecTimer)
               </div>
 
               <div>
-                <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+                <label for="group-remote-password" class="block text-xs font-semibold text-on-surface-variant mb-1">
                   {{ lang === 'ar' ? 'كلمة المرور' : 'Windows Password' }}
                 </label>
                 <input
+                  id="group-remote-password"
                   v-model="groupForm.remote_password"
                   type="password"
                   dir="ltr"
@@ -1165,10 +1181,11 @@ onUnmounted(stopExecTimer)
                   <button
                     type="button"
                     @click="groupForm.default_browser = 'chrome'"
+                    :aria-pressed="groupForm.default_browser === 'chrome'"
                     class="py-2 px-2 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
                     :class="
                       groupForm.default_browser === 'chrome'
-                        ? 'bg-primary-container text-on-primary border-primary-container'
+                        ? 'bg-primary text-on-primary border-primary'
                         : 'bg-surface-container-lowest text-on-surface border-outline-variant/40'
                     "
                   >
@@ -1177,10 +1194,11 @@ onUnmounted(stopExecTimer)
                   <button
                     type="button"
                     @click="groupForm.default_browser = 'edge'"
+                    :aria-pressed="groupForm.default_browser === 'edge'"
                     class="py-2 px-2 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
                     :class="
                       groupForm.default_browser === 'edge'
-                        ? 'bg-primary-container text-on-primary border-primary-container'
+                        ? 'bg-primary text-on-primary border-primary'
                         : 'bg-surface-container-lowest text-on-surface border-outline-variant/40'
                     "
                   >
@@ -1189,10 +1207,11 @@ onUnmounted(stopExecTimer)
                   <button
                     type="button"
                     @click="groupForm.default_browser = 'ie'"
+                    :aria-pressed="groupForm.default_browser === 'ie'"
                     class="py-2 px-2 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
                     :class="
                       groupForm.default_browser === 'ie'
-                        ? 'bg-primary-container text-on-primary border-primary-container'
+                        ? 'bg-primary text-on-primary border-primary'
                         : 'bg-surface-container-lowest text-on-surface border-outline-variant/40'
                     "
                   >
@@ -1209,10 +1228,11 @@ onUnmounted(stopExecTimer)
                   <button
                     type="button"
                     @click="groupForm.default_url_mode = 'structured'"
+                    :aria-pressed="groupForm.default_url_mode === 'structured'"
                     class="py-2 px-3 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
                     :class="
                       groupForm.default_url_mode === 'structured'
-                        ? 'bg-primary-container text-on-primary border-primary-container'
+                        ? 'bg-primary text-on-primary border-primary'
                         : 'bg-surface-container-lowest text-on-surface border-outline-variant/40'
                     "
                   >
@@ -1221,10 +1241,11 @@ onUnmounted(stopExecTimer)
                   <button
                     type="button"
                     @click="groupForm.default_url_mode = 'custom'"
+                    :aria-pressed="groupForm.default_url_mode === 'custom'"
                     class="py-2 px-3 rounded-lg border text-xs font-semibold cursor-pointer transition-colors"
                     :class="
                       groupForm.default_url_mode === 'custom'
-                        ? 'bg-primary-container text-on-primary border-primary-container'
+                        ? 'bg-primary text-on-primary border-primary'
                         : 'bg-surface-container-lowest text-on-surface border-outline-variant/40'
                     "
                   >
@@ -1237,8 +1258,9 @@ onUnmounted(stopExecTimer)
             <!-- Structured URL Inputs -->
             <div v-if="groupForm.default_url_mode === 'structured'" class="grid grid-cols-12 gap-2" dir="ltr">
               <div class="col-span-3 sm:col-span-2">
-                <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Protocol</label>
+                <label for="group-url-protocol" class="block text-xs font-semibold text-on-surface-variant mb-1">Protocol</label>
                 <select
+                  id="group-url-protocol"
                   v-model="groupForm.default_protocol"
                   class="w-full px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant/40 text-sm text-on-surface"
                 >
@@ -1247,8 +1269,9 @@ onUnmounted(stopExecTimer)
                 </select>
               </div>
               <div class="col-span-9 sm:col-span-5">
-                <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">IP / Host</label>
+                <label for="group-url-ip" class="block text-xs font-semibold text-on-surface-variant mb-1">IP / Host</label>
                 <input
+                  id="group-url-ip"
                   v-model="groupForm.default_target_ip"
                   type="text"
                   placeholder="192.168.1.50"
@@ -1256,8 +1279,9 @@ onUnmounted(stopExecTimer)
                 />
               </div>
               <div class="col-span-4 sm:col-span-2">
-                <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Port</label>
+                <label for="group-url-port" class="block text-xs font-semibold text-on-surface-variant mb-1">Port</label>
                 <input
+                  id="group-url-port"
                   v-model="groupForm.default_target_port"
                   type="number"
                   min="1"
@@ -1267,8 +1291,9 @@ onUnmounted(stopExecTimer)
                 />
               </div>
               <div class="col-span-8 sm:col-span-3">
-                <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Path</label>
+                <label for="group-url-path" class="block text-xs font-semibold text-on-surface-variant mb-1">Path</label>
                 <input
+                  id="group-url-path"
                   v-model="groupForm.default_path"
                   type="text"
                   placeholder="/exam"
@@ -1279,8 +1304,9 @@ onUnmounted(stopExecTimer)
 
             <!-- Custom Full URL Input -->
             <div v-else dir="ltr">
-              <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Full Target URL</label>
+              <label for="group-url-full" class="block text-xs font-semibold text-on-surface-variant mb-1">Full Target URL</label>
               <input
+                id="group-url-full"
                 v-model="groupForm.default_custom_url"
                 type="text"
                 placeholder="https://portal.local:8443/login?lab=1"
@@ -1311,10 +1337,11 @@ onUnmounted(stopExecTimer)
               </div>
 
               <div>
-                <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+                <label for="group-boot-delay" class="block text-xs font-semibold text-on-surface-variant mb-1">
                   {{ lang === 'ar' ? 'انتظار بعد الإقلاع (ثانية)' : 'Shell Boot Delay (sec)' }}
                 </label>
                 <input
+                  id="group-boot-delay"
                   v-model.number="groupForm.default_boot_delay_sec"
                   type="number"
                   min="0"
@@ -1324,10 +1351,11 @@ onUnmounted(stopExecTimer)
               </div>
 
               <div>
-                <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+                <label for="group-wake-timeout" class="block text-xs font-semibold text-on-surface-variant mb-1">
                   {{ lang === 'ar' ? 'أقصى مهلة للإيقاظ (ثانية)' : 'Max Wake Timeout (sec)' }}
                 </label>
                 <input
+                  id="group-wake-timeout"
                   v-model.number="groupForm.default_wake_timeout_sec"
                   type="number"
                   min="10"
@@ -1393,7 +1421,8 @@ onUnmounted(stopExecTimer)
                 type="button"
                 @click="memberFilter = 'all'"
                 class="px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                :class="memberFilter === 'all' ? 'bg-primary-container text-on-primary' : 'bg-surface-container text-on-surface-variant'"
+                :aria-pressed="memberFilter === 'all'"
+                :class="memberFilter === 'all' ? 'bg-primary text-on-primary' : 'bg-surface-container text-on-surface-variant'"
               >
                 {{ lang === 'ar' ? 'الكل' : 'All' }}
               </button>
@@ -1401,7 +1430,8 @@ onUnmounted(stopExecTimer)
                 type="button"
                 @click="memberFilter = 'online'"
                 class="px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                :class="memberFilter === 'online' ? 'bg-primary-container text-on-primary' : 'bg-surface-container text-on-surface-variant'"
+                :aria-pressed="memberFilter === 'online'"
+                :class="memberFilter === 'online' ? 'bg-primary text-on-primary' : 'bg-surface-container text-on-surface-variant'"
               >
                 {{ lang === 'ar' ? 'المتصل فقط' : 'Online Only' }}
               </button>
@@ -1428,7 +1458,7 @@ onUnmounted(stopExecTimer)
                     <div class="font-semibold text-on-surface truncate">
                       {{ d.custom_name || d.hostname || d.mac_address }}
                     </div>
-                    <div class="font-data-mono text-[11px] text-on-surface-variant" dir="ltr">
+                    <div class="font-data-mono text-xs text-on-surface-variant" dir="ltr">
                       {{ d.ip_address || '--' }} · {{ d.mac_address }}
                     </div>
                   </div>
@@ -1437,11 +1467,11 @@ onUnmounted(stopExecTimer)
                 <div class="flex items-center gap-1.5 shrink-0">
                   <span
                     v-if="d.has_credentials"
-                    class="px-1.5 py-0.5 rounded bg-primary-container/15 text-primary text-[10px] font-semibold"
+                    class="px-1.5 py-0.5 rounded bg-primary-container/15 text-primary text-xs font-semibold"
                   >
                     {{ lang === 'ar' ? 'بيانات خاصة' : 'Device Creds' }}
                   </span>
-                  <span v-if="d.tags" class="px-1.5 py-0.5 rounded bg-surface-container text-[10px] text-on-surface-variant">
+                  <span v-if="d.tags" class="px-1.5 py-0.5 rounded bg-surface-container text-xs text-on-surface-variant">
                     {{ d.tags }}
                   </span>
                 </div>
@@ -1472,15 +1502,17 @@ onUnmounted(stopExecTimer)
           </button>
         </div>
       </div>
-    </div>
+    </BaseDialog>
 
     <!-- Custom Launch Override Modal -->
-    <div
+    <BaseDialog
       v-if="customLaunchOpen && customLaunchGroup"
-      class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="customLaunchOpen = false"
+      size="2xl"
+      :scroll="false"
+      :title="lang === 'ar' ? 'تشغيل متصفح مخصص' : 'Custom browser launch'"
+      @close="customLaunchOpen = false"
     >
-      <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="rounded-2xl border border-outline-variant/30 max-h-[85dvh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
           <div>
             <h3 class="font-headline-md text-headline-md text-on-surface">
@@ -1493,9 +1525,10 @@ onUnmounted(stopExecTimer)
           <button
             type="button"
             @click="customLaunchOpen = false"
+            aria-label="Close custom launch"
             class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
           >
-            <span class="material-symbols-outlined text-[20px]">close</span>
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
           </button>
         </div>
 
@@ -1507,24 +1540,27 @@ onUnmounted(stopExecTimer)
                 <button
                   type="button"
                   @click="customLaunchForm.browser = 'chrome'"
+                  :aria-pressed="customLaunchForm.browser === 'chrome'"
                   class="py-2 rounded-lg border text-xs font-semibold cursor-pointer"
-                  :class="customLaunchForm.browser === 'chrome' ? 'bg-primary-container text-on-primary border-primary-container' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
+                  :class="customLaunchForm.browser === 'chrome' ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
                 >
                   Chrome
                 </button>
                 <button
                   type="button"
                   @click="customLaunchForm.browser = 'edge'"
+                  :aria-pressed="customLaunchForm.browser === 'edge'"
                   class="py-2 rounded-lg border text-xs font-semibold cursor-pointer"
-                  :class="customLaunchForm.browser === 'edge' ? 'bg-primary-container text-on-primary border-primary-container' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
+                  :class="customLaunchForm.browser === 'edge' ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
                 >
                   Edge
                 </button>
                 <button
                   type="button"
                   @click="customLaunchForm.browser = 'ie'"
+                  :aria-pressed="customLaunchForm.browser === 'ie'"
                   class="py-2 rounded-lg border text-xs font-semibold cursor-pointer"
-                  :class="customLaunchForm.browser === 'ie' ? 'bg-primary-container text-on-primary border-primary-container' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
+                  :class="customLaunchForm.browser === 'ie' ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
                 >
                   IE
                 </button>
@@ -1537,16 +1573,18 @@ onUnmounted(stopExecTimer)
                 <button
                   type="button"
                   @click="customLaunchForm.url_mode = 'structured'"
+                  :aria-pressed="customLaunchForm.url_mode === 'structured'"
                   class="py-2 rounded-lg border text-xs font-semibold cursor-pointer"
-                  :class="customLaunchForm.url_mode === 'structured' ? 'bg-primary-container text-on-primary border-primary-container' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
+                  :class="customLaunchForm.url_mode === 'structured' ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
                 >
                   IP + Port
                 </button>
                 <button
                   type="button"
                   @click="customLaunchForm.url_mode = 'custom'"
+                  :aria-pressed="customLaunchForm.url_mode === 'custom'"
                   class="py-2 rounded-lg border text-xs font-semibold cursor-pointer"
-                  :class="customLaunchForm.url_mode === 'custom' ? 'bg-primary-container text-on-primary border-primary-container' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
+                  :class="customLaunchForm.url_mode === 'custom' ? 'bg-primary text-on-primary border-primary' : 'bg-surface-container-low text-on-surface border-outline-variant/40'"
                 >
                   {{ lang === 'ar' ? 'رابط كامل' : 'Full URL' }}
                 </button>
@@ -1556,29 +1594,29 @@ onUnmounted(stopExecTimer)
 
           <div v-if="customLaunchForm.url_mode === 'structured'" class="grid grid-cols-12 gap-2" dir="ltr">
             <div class="col-span-3 sm:col-span-2">
-              <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Protocol</label>
-              <select v-model="customLaunchForm.protocol" class="w-full px-2 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm">
+              <label for="launch-protocol" class="block text-xs font-semibold text-on-surface-variant mb-1">Protocol</label>
+              <select id="launch-protocol" v-model="customLaunchForm.protocol" class="w-full px-2 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm">
                 <option value="http">http</option>
                 <option value="https">https</option>
               </select>
             </div>
             <div class="col-span-9 sm:col-span-5">
-              <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">IP / Host</label>
-              <input v-model="customLaunchForm.target_ip" type="text" placeholder="192.168.1.50" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
+              <label for="launch-ip" class="block text-xs font-semibold text-on-surface-variant mb-1">IP / Host</label>
+              <input id="launch-ip" v-model="customLaunchForm.target_ip" type="text" placeholder="192.168.1.50" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
             </div>
             <div class="col-span-4 sm:col-span-2">
-              <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Port</label>
-              <input v-model="customLaunchForm.target_port" type="number" min="1" max="65535" placeholder="8080" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
+              <label for="launch-port" class="block text-xs font-semibold text-on-surface-variant mb-1">Port</label>
+              <input id="launch-port" v-model="customLaunchForm.target_port" type="number" min="1" max="65535" placeholder="8080" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
             </div>
             <div class="col-span-8 sm:col-span-3">
-              <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Path</label>
-              <input v-model="customLaunchForm.path" type="text" placeholder="/exam" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
+              <label for="launch-path" class="block text-xs font-semibold text-on-surface-variant mb-1">Path</label>
+              <input id="launch-path" v-model="customLaunchForm.path" type="text" placeholder="/exam" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
             </div>
           </div>
 
           <div v-else dir="ltr">
-            <label class="block text-[11px] font-semibold text-on-surface-variant mb-1">Full Target URL</label>
-            <input v-model="customLaunchForm.custom_url" type="text" placeholder="https://example.com" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
+            <label for="launch-url" class="block text-xs font-semibold text-on-surface-variant mb-1">Full Target URL</label>
+            <input id="launch-url" v-model="customLaunchForm.custom_url" type="text" placeholder="https://example.com" class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant/40 text-sm font-data-mono" />
           </div>
 
           <div v-if="customUrlPreview" class="px-3 py-1.5 rounded-lg bg-surface-container text-xs flex items-center gap-2" dir="ltr">
@@ -1669,15 +1707,17 @@ onUnmounted(stopExecTimer)
           </button>
         </div>
       </div>
-    </div>
+    </BaseDialog>
 
     <!-- Target PC Setup Script (.bat) Modal -->
-    <div
+    <BaseDialog
       v-if="setupModalOpen"
-      class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="setupModalOpen = false"
+      size="3xl"
+      :scroll="false"
+      :title="lang === 'ar' ? 'سكريبت تهيئة الأجهزة المستهدفة' : 'Target PC setup script'"
+      @close="setupModalOpen = false"
     >
-      <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="rounded-2xl border border-outline-variant/30 max-h-[85dvh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
           <div>
             <h3 class="font-headline-md text-headline-md text-on-surface">
@@ -1694,9 +1734,10 @@ onUnmounted(stopExecTimer)
           <button
             type="button"
             @click="setupModalOpen = false"
+            aria-label="Close setup script"
             class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
           >
-            <span class="material-symbols-outlined text-[20px]">close</span>
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
           </button>
         </div>
 
@@ -1749,15 +1790,17 @@ onUnmounted(stopExecTimer)
           </button>
         </div>
       </div>
-    </div>
+    </BaseDialog>
 
     <!-- Add NetPulse User (.bat) Modal -->
-    <div
+    <BaseDialog
       v-if="addUserModalOpen"
-      class="fixed inset-0 z-[90] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="addUserModalOpen = false"
+      size="2xl"
+      :scroll="false"
+      :title="lang === 'ar' ? 'إضافة مستخدم NetPulse' : 'Add NetPulse user'"
+      @close="addUserModalOpen = false"
     >
-      <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="rounded-2xl border border-outline-variant/30 max-h-[85dvh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
           <div>
             <h3 class="font-headline-md text-headline-md text-on-surface">
@@ -1774,19 +1817,21 @@ onUnmounted(stopExecTimer)
           <button
             type="button"
             @click="addUserModalOpen = false"
+            aria-label="Close add user"
             class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
           >
-            <span class="material-symbols-outlined text-[20px]">close</span>
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
           </button>
         </div>
 
         <div class="p-6 overflow-y-auto space-y-4">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+              <label for="adduser-username" class="block text-xs font-semibold text-on-surface-variant mb-1">
                 {{ lang === 'ar' ? 'اسم المستخدم' : 'Username' }}
               </label>
               <input
+                id="adduser-username"
                 v-model="addUserForm.username"
                 @change="refreshAddUserScript"
                 type="text"
@@ -1797,11 +1842,12 @@ onUnmounted(stopExecTimer)
             </div>
 
             <div>
-              <label class="block text-xs font-semibold text-on-surface-variant mb-1">
+              <label for="adduser-password" class="block text-xs font-semibold text-on-surface-variant mb-1">
                 {{ lang === 'ar' ? 'كلمة المرور' : 'Password' }}
               </label>
               <div class="flex items-center gap-1.5">
                 <input
+                  id="adduser-password"
                   v-model="addUserForm.password"
                   @change="refreshAddUserScript"
                   :type="showAddUserPw ? 'text' : 'password'"
@@ -1815,8 +1861,9 @@ onUnmounted(stopExecTimer)
                   @click="showAddUserPw = !showAddUserPw"
                   class="px-2.5 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-on-surface-variant cursor-pointer"
                   :title="showAddUserPw ? 'Hide' : 'Show'"
+                  :aria-label="showAddUserPw ? 'Hide password' : 'Show password'"
                 >
-                  <span class="material-symbols-outlined text-[18px]">{{ showAddUserPw ? 'visibility_off' : 'visibility' }}</span>
+                  <span class="material-symbols-outlined text-[18px]" aria-hidden="true">{{ showAddUserPw ? 'visibility_off' : 'visibility' }}</span>
                 </button>
               </div>
             </div>
@@ -1873,15 +1920,17 @@ onUnmounted(stopExecTimer)
           </button>
         </div>
       </div>
-    </div>
+    </BaseDialog>
 
     <!-- Execution Progress & Results Modal -->
-    <div
+    <BaseDialog
       v-if="execModalOpen"
-      class="fixed inset-0 z-[95] bg-on-surface/40 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="!execRunning && (execModalOpen = false)"
+      size="3xl"
+      :scroll="false"
+      :title="lang === 'ar' ? 'تقدم التنفيذ' : 'Execution progress'"
+      @close="!execRunning && (execModalOpen = false)"
     >
-      <div class="bg-surface-container-lowest rounded-2xl shadow-2xl border border-outline-variant/30 max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="rounded-2xl border border-outline-variant/30 max-h-[85dvh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-6 py-4 border-b border-outline-variant/20">
           <div>
             <h3 class="font-headline-md text-headline-md text-on-surface">{{ execTitle }}</h3>
@@ -1891,9 +1940,10 @@ onUnmounted(stopExecTimer)
             v-if="!execRunning"
             type="button"
             @click="execModalOpen = false"
+            aria-label="Close execution results"
             class="p-1 rounded-lg hover:bg-surface-container text-on-surface-variant cursor-pointer"
           >
-            <span class="material-symbols-outlined text-[20px]">close</span>
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
           </button>
         </div>
 
@@ -1942,11 +1992,11 @@ onUnmounted(stopExecTimer)
                       <td class="py-2 px-3 font-semibold text-on-surface">{{ r.name }}</td>
                       <td class="py-2 px-3 font-data-mono text-on-surface-variant" dir="ltr">
                         <div>{{ r.ip_address || '--' }}</div>
-                        <div class="text-[10px]">{{ r.mac_address }}</div>
+                        <div class="text-xs">{{ r.mac_address }}</div>
                       </td>
                       <td class="py-2 px-3">
                         <span
-                          class="inline-block px-2 py-0.5 rounded-full border text-[11px] font-semibold"
+                          class="inline-block px-2 py-0.5 rounded-full border text-xs font-semibold"
                           :class="stageBadge(r).cls"
                         >
                           {{ stageBadge(r).label }}
@@ -1985,12 +2035,12 @@ onUnmounted(stopExecTimer)
           <button
             type="button"
             @click="execModalOpen = false"
-            class="px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-semibold cursor-pointer"
+            class="px-4 py-2 rounded-lg bg-primary text-on-primary text-xs font-semibold cursor-pointer"
           >
             {{ lang === 'ar' ? 'إغلاق' : 'Close' }}
           </button>
         </div>
       </div>
-    </div>
+    </BaseDialog>
   </div>
 </template>

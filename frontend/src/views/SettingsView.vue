@@ -4,11 +4,15 @@ import { apiGet, apiPost, apiDelete } from '../api/client'
 import { useAuth } from '../composables/useAuth'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
+import { confirmAction } from '../composables/useConfirm'
+import InlineError from '../components/InlineError.vue'
 
 const { isAdmin, user } = useAuth()
 const { t, lang, setLang } = useI18n()
 const { showToast } = useToast()
 
+const loading = ref(true)
+const loadError = ref('')
 const defaultCidrs = ref('')
 const pingCount = ref(4)
 const pruneDays = ref(30)
@@ -37,6 +41,8 @@ const prunePreviewCount = ref(null)
 const pruneConfirm = ref(false)
 
 async function loadSettings() {
+  loading.value = true
+  loadError.value = ''
   try {
     const s = await apiGet('/api/settings')
     defaultCidrs.value = s.default_cidrs || ''
@@ -58,7 +64,9 @@ async function loadSettings() {
       await Promise.all([loadUsers(), loadBackups(), loadPrunePreview()])
     }
   } catch (err) {
-    showToast(err.message, 'error')
+    loadError.value = err.message
+  } finally {
+    loading.value = false
   }
 }
 
@@ -199,7 +207,7 @@ async function removeUser(u) {
   const msg = lang.value === 'ar'
     ? `هل تريد حذف المستخدم "${u.username}" نهائياً؟`
     : `Permanently delete user "${u.username}"?`
-  if (!window.confirm(msg)) return
+  if (!(await confirmAction({ message: msg, danger: true }))) return
   try {
     await apiDelete(`/api/users/${u.username}`)
     await loadUsers()
@@ -212,7 +220,10 @@ onMounted(loadSettings)
 </script>
 
 <template>
-  <div class="flex flex-col w-full pb-margin max-w-5xl space-y-6">
+  <div class="flex flex-col w-full pb-margin max-w-5xl space-y-6" :aria-busy="loading">
+    <div v-if="loading" class="py-2 text-xs text-on-surface-variant">
+      {{ lang === 'ar' ? 'جاري تحميل الإعدادات...' : 'Loading settings…' }}
+    </div>
     <div class="py-space-md">
       <div class="flex items-center gap-space-xs text-primary font-label-sm text-label-sm uppercase tracking-wider mb-1">
         <span class="material-symbols-outlined text-[16px]">settings</span>
@@ -224,65 +235,67 @@ onMounted(loadSettings)
       </p>
     </div>
 
+    <InlineError v-if="loadError" :message="loadError" @retry="loadSettings" />
+
     <!-- Core + Scheduler + Quarantine Settings -->
     <div class="bg-surface-container-lowest rounded-xl shadow-sm p-space-lg flex flex-col gap-space-md">
       <div class="grid grid-cols-1 md:grid-cols-3 gap-space-md">
         <div class="md:col-span-3">
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+          <label for="set-cidrs" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
             {{ t('Configured Subnets (comma-separated CIDRs)') }}
           </label>
-          <input v-model="defaultCidrs" :disabled="!isAdmin" type="text" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono text-on-surface focus:outline-none" />
+          <input id="set-cidrs" v-model="defaultCidrs" :disabled="!isAdmin" type="text" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono text-on-surface focus:outline-none" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">{{ t('Live Ping Count') }}</label>
-          <input v-model.number="pingCount" :disabled="!isAdmin" type="number" min="1" max="20" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
+          <label for="set-ping-count" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">{{ t('Live Ping Count') }}</label>
+          <input id="set-ping-count" v-model.number="pingCount" :disabled="!isAdmin" type="number" min="1" max="20" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">{{ t('Prune Offline Devices After (days)') }}</label>
-          <input v-model.number="pruneDays" :disabled="!isAdmin" @change="loadPrunePreview" type="number" min="1" max="365" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
+          <label for="set-prune-days" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">{{ t('Prune Offline Devices After (days)') }}</label>
+          <input id="set-prune-days" v-model.number="pruneDays" :disabled="!isAdmin" @change="loadPrunePreview" type="number" min="1" max="365" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">{{ t('Wake-on-LAN UDP Port') }}</label>
-          <input v-model.number="wolPort" :disabled="!isAdmin" type="number" min="1" max="65535" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
+          <label for="set-wol-port" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">{{ t('Wake-on-LAN UDP Port') }}</label>
+          <input id="set-wol-port" v-model.number="wolPort" :disabled="!isAdmin" type="number" min="1" max="65535" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+          <label for="set-auto-scan" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
             {{ lang === 'ar' ? 'الفحص التلقائي (دقائق، 0 = معطّل)' : 'Auto Scan Interval (min, 0=off)' }}
           </label>
-          <input v-model.number="autoScanMinutes" :disabled="!isAdmin" type="number" min="0" max="1440" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
+          <input id="set-auto-scan" v-model.number="autoScanMinutes" :disabled="!isAdmin" type="number" min="0" max="1440" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+          <label for="set-auto-latency" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
             {{ lang === 'ar' ? 'مسح الكمون التلقائي (دقائق، 0 = معطّل)' : 'Auto Latency Sweep (min, 0=off)' }}
           </label>
-          <input v-model.number="autoLatencyMinutes" :disabled="!isAdmin" type="number" min="0" max="1440" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
+          <input id="set-auto-latency" v-model.number="autoLatencyMinutes" :disabled="!isAdmin" type="number" min="0" max="1440" dir="ltr" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-data-mono" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">Language / اللغة</label>
-          <select v-model="uiLanguage" :disabled="!isAdmin" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-body-md text-body-md">
+          <label for="set-language" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">Language / اللغة</label>
+          <select id="set-language" v-model="uiLanguage" :disabled="!isAdmin" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-body-md text-body-md">
             <option value="ar">العربية (RTL)</option>
             <option value="en">English (LTR)</option>
           </select>
         </div>
 
         <div class="md:col-span-2">
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+          <label for="set-vendor-allowlist" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
             {{ lang === 'ar' ? 'قائمة الشركات المسموحة للعزل' : 'Quarantine Vendor Allowlist (comma-separated)' }}
           </label>
-          <input v-model="quarantineVendorAllowlist" :disabled="!isAdmin" type="text" placeholder="Apple, Dell, HP" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg text-xs" />
+          <input id="set-vendor-allowlist" v-model="quarantineVendorAllowlist" :disabled="!isAdmin" type="text" placeholder="Apple, Dell, HP" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg text-xs" />
         </div>
 
         <div>
-          <label class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
+          <label for="set-snmp" class="block font-label-sm text-label-sm text-on-surface-variant uppercase mb-1">
             {{ lang === 'ar' ? 'مجتمع SNMP v2c (اختياري)' : 'SNMP v2c Community (optional)' }}
           </label>
-          <input v-model="snmpCommunity" :disabled="!isAdmin" type="text" dir="ltr" placeholder="public" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-xs" />
+          <input id="set-snmp" v-model="snmpCommunity" :disabled="!isAdmin" type="text" dir="ltr" placeholder="public" class="w-full bg-surface-container-low px-space-md py-space-sm rounded-lg font-data-mono text-xs" />
         </div>
       </div>
 
@@ -322,9 +335,9 @@ onMounted(loadSettings)
       </h2>
 
       <form @submit.prevent="createUser" class="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
-        <input v-model="newUser.username" required :placeholder="lang === 'ar' ? 'اسم المستخدم' : 'Username'" class="px-3 py-2 rounded-lg bg-surface-container-low text-xs" />
-        <input v-model="newUser.password" required type="password" :placeholder="lang === 'ar' ? 'كلمة المرور (10+)' : 'Password (10+ chars)'" class="px-3 py-2 rounded-lg bg-surface-container-low text-xs" />
-        <select v-model="newUser.role" class="px-3 py-2 rounded-lg bg-surface-container-low text-xs">
+        <input v-model="newUser.username" required :placeholder="lang === 'ar' ? 'اسم المستخدم' : 'Username'" :aria-label="lang === 'ar' ? 'اسم المستخدم' : 'Username'" class="px-3 py-2 rounded-lg bg-surface-container-low text-xs" />
+        <input v-model="newUser.password" required type="password" :placeholder="lang === 'ar' ? 'كلمة المرور (10+)' : 'Password (10+ chars)'" :aria-label="lang === 'ar' ? 'كلمة المرور' : 'Password'" class="px-3 py-2 rounded-lg bg-surface-container-low text-xs" />
+        <select v-model="newUser.role" :aria-label="lang === 'ar' ? 'الدور' : 'Role'" class="px-3 py-2 rounded-lg bg-surface-container-low text-xs">
           <option value="viewer">viewer</option>
           <option value="admin">admin</option>
         </select>
@@ -337,27 +350,27 @@ onMounted(loadSettings)
         <table class="w-full text-xs">
           <thead class="text-on-surface-variant border-b border-outline-variant/20">
             <tr>
-              <th class="py-2 text-start">{{ lang === 'ar' ? 'المستخدم' : 'Username' }}</th>
-              <th class="py-2 text-start">{{ lang === 'ar' ? 'الدور' : 'Role' }}</th>
-              <th class="py-2 text-start">{{ lang === 'ar' ? 'الحالة' : 'Status' }}</th>
-              <th class="py-2 text-start">{{ lang === 'ar' ? 'آخر دخول' : 'Last Login' }}</th>
-              <th class="py-2 text-end">{{ lang === 'ar' ? 'إجراءات' : 'Actions' }}</th>
+              <th scope="col" class="py-2 text-start">{{ lang === 'ar' ? 'المستخدم' : 'Username' }}</th>
+              <th scope="col" class="py-2 text-start">{{ lang === 'ar' ? 'الدور' : 'Role' }}</th>
+              <th scope="col" class="py-2 text-start">{{ lang === 'ar' ? 'الحالة' : 'Status' }}</th>
+              <th scope="col" class="py-2 text-start">{{ lang === 'ar' ? 'آخر دخول' : 'Last Login' }}</th>
+              <th scope="col" class="py-2 text-end">{{ lang === 'ar' ? 'إجراءات' : 'Actions' }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-outline-variant/10">
             <tr v-for="u in usersList" :key="u.username">
               <td class="py-2 font-mono font-semibold">{{ u.username }}</td>
               <td class="py-2">{{ u.role }}</td>
-              <td class="py-2">{{ u.disabled ? 'Disabled' : 'Active' }}</td>
+              <td class="py-2">{{ u.disabled ? (lang === 'ar' ? 'معطّل' : 'Disabled') : (lang === 'ar' ? 'نشط' : 'Active') }}</td>
               <td class="py-2 font-mono text-on-surface-variant">{{ u.last_login || '-' }}</td>
               <td class="py-2 text-end space-x-2 rtl:space-x-reverse">
-                <button v-if="u.username !== user?.username" @click="toggleUserRole(u)" class="px-2 py-1 rounded bg-surface-container text-[11px]">
+                <button v-if="u.username !== user?.username" type="button" @click="toggleUserRole(u)" class="px-2 py-1 rounded bg-surface-container text-xs">
                   {{ u.role === 'admin' ? 'Make Viewer' : 'Make Admin' }}
                 </button>
-                <button v-if="u.username !== user?.username" @click="toggleUserDisabled(u)" class="px-2 py-1 rounded bg-surface-container text-[11px]">
+                <button v-if="u.username !== user?.username" type="button" @click="toggleUserDisabled(u)" class="px-2 py-1 rounded bg-surface-container text-xs">
                   {{ u.disabled ? 'Enable' : 'Disable' }}
                 </button>
-                <button v-if="u.username !== user?.username" @click="removeUser(u)" class="px-2 py-1 rounded bg-error/15 text-error text-[11px]">
+                <button v-if="u.username !== user?.username" type="button" @click="removeUser(u)" class="px-2 py-1 rounded bg-error/15 text-error text-xs">
                   Delete
                 </button>
               </td>
@@ -371,7 +384,7 @@ onMounted(loadSettings)
     <div v-if="isAdmin" class="grid grid-cols-1 md:grid-cols-2 gap-4">
       <div class="bg-surface-container-lowest rounded-xl shadow-sm p-space-lg space-y-3">
         <h2 class="text-sm font-bold text-on-surface">{{ lang === 'ar' ? 'استعادة نسخة احتياطية' : 'Restore Database Backup' }}</h2>
-        <select v-model="selectedBackup" class="w-full px-3 py-2 rounded-lg bg-surface-container-low text-xs font-mono">
+        <select v-model="selectedBackup" :aria-label="lang === 'ar' ? 'ملف النسخة الاحتياطية' : 'Backup file'" class="w-full px-3 py-2 rounded-lg bg-surface-container-low text-xs font-mono">
           <option v-if="backupsList.length === 0" value="">No backups found</option>
           <option v-for="b in backupsList" :key="b.name" :value="b.name">{{ b.name }} ({{ b.size_kb }} KB)</option>
         </select>
@@ -379,7 +392,7 @@ onMounted(loadSettings)
           <input type="checkbox" v-model="restoreConfirm" />
           {{ lang === 'ar' ? 'أؤكد استبدال قاعدة البيانات الحالية' : 'I confirm replacing the live database' }}
         </label>
-        <button @click="restoreBackup" :disabled="!selectedBackup || !restoreConfirm" class="px-4 py-2 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 text-xs font-semibold disabled:opacity-40 cursor-pointer">
+        <button type="button" @click="restoreBackup" :disabled="!selectedBackup || !restoreConfirm" class="px-4 py-2 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 text-xs font-semibold disabled:opacity-40 cursor-pointer">
           {{ lang === 'ar' ? 'استعادة الآن' : 'Restore Selected' }}
         </button>
       </div>
@@ -387,11 +400,11 @@ onMounted(loadSettings)
       <div class="bg-surface-container-lowest rounded-xl shadow-sm p-space-lg space-y-3">
         <h2 class="text-sm font-bold text-on-surface">{{ lang === 'ar' ? 'تنظيف السجلات القديمة' : 'Maintenance Prune' }}</h2>
         <div class="flex gap-2">
-          <select v-model="pruneTarget" @change="loadPrunePreview" class="flex-1 px-3 py-2 rounded-lg bg-surface-container-low text-xs">
+          <select v-model="pruneTarget" @change="loadPrunePreview" :aria-label="lang === 'ar' ? 'هدف التنظيف' : 'Prune target'" class="flex-1 px-3 py-2 rounded-lg bg-surface-container-low text-xs">
             <option value="offline_devices">{{ lang === 'ar' ? 'الأجهزة غير المتصلة القديمة' : 'Stale Offline Devices' }}</option>
             <option value="events">{{ lang === 'ar' ? 'سجل الأحداث القديم' : 'Old Audit Events' }}</option>
           </select>
-          <button @click="loadPrunePreview" class="px-3 py-2 rounded-lg bg-surface-container text-xs cursor-pointer">Preview</button>
+          <button type="button" @click="loadPrunePreview" class="px-3 py-2 rounded-lg bg-surface-container text-xs cursor-pointer">Preview</button>
         </div>
         <div v-if="prunePreviewCount !== null" class="text-xs font-semibold text-amber-800">
           {{ lang === 'ar' ? `عدد السجلات المطابقة للحذف: ${prunePreviewCount}` : `Records matching deletion: ${prunePreviewCount}` }}
@@ -400,7 +413,7 @@ onMounted(loadSettings)
           <input type="checkbox" v-model="pruneConfirm" />
           {{ lang === 'ar' ? 'تأكيد الحذف النهائي' : 'Confirm permanent deletion' }}
         </label>
-        <button @click="runPrune" :disabled="!pruneConfirm" class="px-4 py-2 rounded-lg bg-error/15 text-error border border-error/30 text-xs font-semibold disabled:opacity-40">
+        <button type="button" @click="runPrune" :disabled="!pruneConfirm" class="px-4 py-2 rounded-lg bg-error/15 text-error border border-error/30 text-xs font-semibold disabled:opacity-40">
           {{ lang === 'ar' ? 'تنفيذ التنظيف' : 'Prune Now' }}
         </button>
       </div>
